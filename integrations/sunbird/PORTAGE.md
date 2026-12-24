@@ -4,13 +4,13 @@ Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midn
 
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
-| Midnightcord | 69 | 13 | 56 | 138 |
+| Midnightcord | 69 | 12 | 57 | 138 |
 | Hérités | 101 | 50 | 127 | 278 |
-| Total | 170 | 63 | 183 | 416 |
+| Total | 170 | 62 | 184 | 416 |
 
 La jauge de [midnightcord.fr](https://midnightcord.fr/) mesure la part des plugins dont au moins une fonction a été portée. Elle additionne les colonnes « Partiels identifiés » et « À vérifier » et divise le résultat par le total. Pour chaque nouveau portage, déplacer le plugin dans sa ligne d’origine et actualiser la ligne Total au même commit. Le site relit ce tableau automatiquement.
 
-Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 39 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 183 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
+Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 39 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 184 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
 
 Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cfa6391270ecad36af3d3023c07d3eed67bad42) contient 81 composants WASM. Chacun a réussi un cycle d’activation, de désactivation et de réactivation dans le simulateur Windows de Sunbird. Plusieurs plugins utilisent le même composant. Le nombre de composants ne sert donc pas au calcul de la jauge.
 
@@ -26,6 +26,7 @@ Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnem
 - **[VcNarrator](vc-narrator.mts)** — Sept modèles prévisualisables. Les déplacements annoncent la destination si elle est visible. Les conférences peuvent exclure les auditeurs. La restitution vocale Windows reste à écouter en session.
 - **[FriendInvites](friend-invites.mts)** — Consultation des liens privés, de leurs échéances et utilisations. Les boutons de création et de révocation demandent confirmation et utilisent les opérations natives disponibles. Activation indépendante de FriendCodes.
 - **[GifTeams](gif-teams.mts)** — Sur les teams avec import autorisé, chaque page reçue compare les favoris du compte actif. Une confirmation d’écriture ne suffit pas pour afficher une étoile. Le sélecteur natif et la persistance après redémarrage restent à vérifier dans Discord.
+- **[WhosWatching](whos-watching.mts)** — Survol et compteur dans l’en-tête du salon. La liste de spectateurs s’actualise par pages de huit et donne accès aux profils avec les avatars du compte. Le rendu pendant un partage reste à vérifier.
 
 ## Dernières intégrations
 
@@ -65,7 +66,6 @@ Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnem
 | SilenceUsers | [`d8566f2`](https://github.com/Karmahghosting/midnightcord/commit/d8566f2d0e78fa4aa61087c10a432aea2ac70e75) | Les modifications sans auteur sont reconnues pour les messages récemment filtrés. Silence local si les indicateurs sont disponibles. Les notifications indépendantes restent hors de portée. |
 | ContentWarning | [`65d587c`](https://github.com/Karmahghosting/midnightcord/commit/65d587c9384ab9d4e25063ed1da7abe153159dc9) | Les fichiers joints reçoivent aussi un spoiler local si le texte correspond. Les aperçus enrichis et le survol restent à traiter. |
 | BetterBanReasons | [`6668bb4`](https://github.com/Karmahghosting/midnightcord/commit/6668bb4db7447a92bd5784c340d0ef0cfd143734) | Motif ponctuel et choix de durée par motif. Copie et rappel de la durée, sans remplissage du formulaire de bannissement. |
-| WhosWatching | [`f991f68`](https://github.com/Karmahghosting/midnightcord/commit/f991f68e77817a128cdfe5421e01e9e588477167) | Sur demande, jusqu’à quatre spectateurs dans l’infobulle de l’en-tête du salon. La liste dépend des événements du partage. |
 | CharacterCounter | [Module](character-counter/src/plugin.rs) | Compteur natif sur les versions compatibles avec `composer-count`. Fenêtre de secours si l’hôte refuse la décoration. Compteur reconnu sur la 2.0.102170. Affichage à vérifier en session. |
 
 ## Premier lot
@@ -303,7 +303,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 
 ## Autres portages partiels
 
-Les quatre tableaux précédents détaillent 35 portages partiels. Les 28 autres figurent ci-dessous.
+Les quatre tableaux précédents détaillent 34 portages partiels. Les 28 autres figurent ci-dessous.
 
 - **BetterFolders** ([`70aa7011`](https://github.com/Karmahghosting/midnightcord/commit/70aa7011094c877c4835a16fc65dbfd8430b6014)) — Animation locale facultative de la colonne. Le placement des icônes de dossier reste à porter.
 - **BetterRoleContext** ([`14fed49`](https://github.com/Karmahghosting/midnightcord/commit/14fed49ab73e521c3a4ae5e7df2bf4166e8a20be)) — Accès depuis le serveur, le menu d’un membre, les réglages et Backpack. Filtrage des rôles et copie des identifiants même sans couleur. L’édition et le clic sur les pastilles de rôle restent dépendants du SDK.

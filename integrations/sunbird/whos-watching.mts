@@ -11,7 +11,9 @@ type Stream = { stream_key?: string; viewer_ids?: unknown; };
 type Snapshot = { owner: string; key: string; viewers: string[]; };
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Panel = { revoke(): void; };
-type Ticket = { page?: Panel; };
+type Ticket = { page?: Panel; offset: number; };
+type Section = { type: "text"; text: string; } | { type: "image"; url: string; width: number; height: number; }
+    | { type: "buttons"; buttons: { label: string; onPress(): void; }[]; };
 type Header = (() => void) & { update?(patch: { label: string; }): void; };
 interface Host {
     gateway?: { ready?: unknown; streamCreate?: unknown; streamUpdate?: unknown; streamDelete?: unknown; };
@@ -29,9 +31,11 @@ interface Host {
     ui: {
         currentPlace?(): { currentUserId?: string | null; };
         supportsRevocablePageOnClose?: true;
+        supportsPageImages?: true;
+        openUrl?(url: string): void;
         addHeaderButton?(options: { label: string; icon: string; onPress(ctx?: { currentUserId?: string | null; }): void; }): Header;
         openRevocablePage?(options: {
-            title: string; sections: { type: "text"; text: string; }[]; onClose(): void;
+            title: string; sections: Section[]; onClose(): void;
         }): Panel;
         toast?(text: string): void;
     };
@@ -41,6 +45,7 @@ const title = "Qui regarde mon stream ?";
 const icon = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>';
 const maximum = 100;
 const tooltipLimit = 4;
+const pageSize = 8;
 
 function owned(key: unknown, account: string): key is string {
     if (typeof key !== "string" || key.length > 70) return false;
@@ -51,25 +56,26 @@ function owned(key: unknown, account: string): key is string {
 
 // Only look up IDs Discord just reported as viewers of the foreground user's own stream.
 async function names(stores: MessageLogStores, current: Snapshot) {
-    const result = new Map<string, string>();
+    const result = new Map<string, { name: string; avatar?: string; }>();
     if (!current.viewers.length) return result;
     const keys = current.viewers.map(id => id.padStart(20, "0"));
-    const rows = await stores.sql<{ id: string; name: unknown; }>(`WITH owner AS (
+    const rows = await stores.sql<{ id: string; name: unknown; avatar?: unknown; }>(`WITH owner AS (
         SELECT ${logCacheDocument} AS doc FROM meta WHERE k = 'me'
     ), viewers AS (
         SELECT k, ${logCacheDocument} AS doc FROM users WHERE k IN (${keys.map(() => "?").join(",")})
     )
     SELECT JSON_EXTRACT(doc, '$.id') AS id,
+        JSON_EXTRACT(doc,'$.avatar') AS avatar,
         COALESCE(JSON_EXTRACT(doc,'$.global_name'), JSON_EXTRACT(doc,'$.username')) AS name
     FROM viewers WHERE (SELECT JSON_EXTRACT(doc, '$.id') FROM owner) = ?
         AND JSON_TYPE(doc, '$.id') = 'text'
         AND k = SUBSTR('00000000000000000000' || JSON_EXTRACT(doc, '$.id'), -20)
         AND COALESCE(JSON_TYPE(doc,'$.deleted'),'null') IN ('false','null')
         AND COALESCE(JSON_TYPE(doc,'$.redacted'),'null') IN ('false','null')`, ...keys, current.owner);
-    for (const { id, name } of rows) {
+    for (const { id, name, avatar } of rows) {
         if (typeof name !== "string" || !current.viewers.includes(id) || name.length > 100) continue;
         const clean = name.replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, " ").trim();
-        if (clean) result.set(id, clean);
+        if (clean) result.set(id, { name: clean, avatar: typeof avatar === "string" && /^(?:a_)?[a-f0-9]{32}$/.test(avatar) ? avatar : undefined });
     }
     return result;
 }
@@ -116,7 +122,7 @@ export function registerWhosWatching(host: Host, defaults: { enabled?: boolean; 
         if (handle !== button || snapshot !== current || owner() !== current.owner || !settings.whosWatchingHoverNames) return;
         const visible: string[] = [];
         for (const id of ids) {
-            const name = safeProfileName(labels.get(id));
+            const name = safeProfileName(labels.get(id)?.name);
             if (name) visible.push(Array.from(name).slice(0, 30).join(""));
         }
         if (!visible.length) return;
@@ -152,20 +158,40 @@ export function registerWhosWatching(host: Host, defaults: { enabled?: boolean; 
         if (!active || !settings.whosWatchingEnabled) reset();
         else render();
     }
-    async function show() {
+    async function show(offset = 0) {
         if (!active) return;
         const current = snapshot;
         if (!current || current.owner !== owner()) return ui.toast?.("Aucune liste de spectateurs reçue pour ton stream.");
         close();
-        const view: Ticket = ticket = {};
+        const total = current.viewers.length;
+        offset = Math.min(offset, Math.max(0, Math.floor((total - 1) / pageSize) * pageSize));
+        const viewers = current.viewers.slice(offset, offset + pageSize);
+        const view: Ticket = ticket = { offset };
         const valid = () => ticket === view && snapshot === current && current.owner === owner();
-        const labels = stores?.sql ? await names(stores, current).catch(() => undefined) : undefined;
+        const labels = stores?.sql ? await names(stores, { ...current, viewers }).catch(() => undefined) : undefined;
         if (!valid()) return;
-        const lines = current.viewers.map(id => labels?.has(id) ? labels.get(id) + " · " + id : id);
+        const sections: Section[] = [];
+        if (!total) sections.push({ type: "text", text: "Personne ne regarde ton stream pour le moment." });
+        for (const id of viewers) {
+            const profile = labels?.get(id);
+            if (ui.supportsPageImages && profile?.avatar) sections.push({
+                type: "image", url: `https://cdn.discordapp.com/avatars/${id}/${profile.avatar}.png?size=64`, width: 40, height: 40
+            });
+            const label = profile ? profile.name + " · " + id : id;
+            if (ui.openUrl) sections.push({ type: "buttons", buttons: [{ label, onPress() {
+                if (!valid()) return;
+                close();
+                try { ui.openUrl?.("discord://-/users/" + id); } catch { ui.toast?.("Impossible d’ouvrir ce profil."); }
+            } }] });
+            else sections.push({ type: "text", text: label });
+        }
+        if (total > pageSize) sections.push({ type: "buttons", buttons: [
+            ...(offset ? [{ label: "Précédents", onPress() { if (valid()) void show(offset - pageSize); } }] : []),
+            ...(offset + pageSize < total ? [{ label: "Suivants", onPress() { if (valid()) void show(offset + pageSize); } }] : [])
+        ] });
         try {
             const page = open({
-                title: title + " (" + lines.length + ")",
-                sections: [{ type: "text", text: lines.join("\n") || "Personne ne regarde ton stream pour le moment." }],
+                title: title + " (" + total + ")", sections,
                 onClose() { if (ticket === view) ticket = undefined; }
             });
             if (valid()) view.page = page;
@@ -182,11 +208,11 @@ export function registerWhosWatching(host: Host, defaults: { enabled?: boolean; 
         if (!Array.isArray(ids) || ids.length > maximum || !ids.every(isSnowflake)) return reset();
         const viewers = Array.from(new Set<string>(ids)).filter(id => id !== account).sort();
         if (snapshot?.key === event.stream_key && viewers.join(",") === snapshot.viewers.join(",")) return;
-        const reopen = ticket !== undefined && snapshot?.key === event.stream_key;
+        const reopen = snapshot?.key === event.stream_key ? ticket?.offset : undefined;
         close();
         snapshot = { owner: account, key: event.stream_key, viewers };
         render();
-        if (reopen) void show();
+        if (reopen !== undefined) void show(reopen);
     }
     host.hook(gateway.streamCreate, { after: receive });
     host.hook(gateway.streamUpdate, { after: receive });

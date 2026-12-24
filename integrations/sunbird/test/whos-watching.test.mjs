@@ -11,7 +11,7 @@ const guild = "423456789012345678";
 const stream_key = ["guild", guild, channel, me].join(":");
 const data = { stream_key, viewer_ids: [me, who, who] };
 
-function fixture(t, override) {
+function fixture(t, override, ui = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE users(k TEXT PRIMARY KEY, v TEXT);");
@@ -23,6 +23,7 @@ function fixture(t, override) {
     const host = {
         discord: { foregroundUser: () => foreground },
         ui: {
+            ...ui,
             currentPlace: () => ({ currentUserId: me }),
             supportsRevocablePageOnClose: true,
             addHeaderButton(b) {
@@ -77,6 +78,46 @@ test("Shows only viewers on my own stream, looks up their local names on demand 
     f.hooks.end({ stream_key }, true);
     assert.equal(f.pages[1].closed, true);
     assert.equal(f.buttons.length, 0);
+});
+
+test("viewer profiles open only from the current page with validated avatar hashes", async t => {
+    const opened = [];
+    const f = fixture(t, undefined, { supportsPageImages: true, openUrl: url => opened.push(url) });
+    const avatar = "a_" + "f".repeat(32);
+    f.db.prepare("UPDATE users SET v = ?").run(JSON.stringify({ id: who, global_name: "Mina", avatar }));
+    f.hooks.create(data, true);
+    f.show();
+    await f.tick();
+    const [image, action] = f.pages.at(-1).sections;
+    assert.equal(image.url, `https://cdn.discordapp.com/avatars/${who}/${avatar}.png?size=64`);
+    f.db.prepare("UPDATE users SET v = ?").run(JSON.stringify({ id: who, global_name: "Mina", avatar: "../not-an-avatar" }));
+    f.show();
+    await f.tick();
+    action.buttons[0].onPress();
+    assert.deepEqual(opened, []);
+    const button = f.pages.at(-1).sections[0].buttons[0];
+    button.onPress();
+    button.onPress();
+    assert.deepEqual(opened, ["discord://-/users/" + who]);
+});
+
+test("viewer pages stay bounded and revoke old profile actions on stream updates", async t => {
+    const f = fixture(t, undefined, { openUrl: assert.fail });
+    const ids = Array.from({ length: 10 }, (_, n) => String(BigInt(who) + BigInt(n)));
+    f.hooks.create({ stream_key, viewer_ids: ids }, true);
+    f.show();
+    await f.tick();
+    assert.equal(f.reads.at(-1).length, 9);
+    f.pages.at(-1).sections.at(-1).buttons[0].onPress();
+    await f.tick();
+    assert.equal(f.reads.at(-1).length, 3);
+    const stale = f.pages.at(-1).sections[0].buttons[0];
+    f.hooks.update(data, true);
+    await f.tick();
+    assert.match(f.pages.at(-1).sections[0].buttons[0].label, /Mina/);
+    stale.onPress();
+    f.foreground(who);
+    f.pages.at(-1).sections[0].buttons[0].onPress();
 });
 
 test("native hover labels are opt-in, bounded and never expose unresolved viewer IDs", async t => {
