@@ -53,12 +53,12 @@ function fixture(t, options = {}, messages) {
     room({ name: "Deuxième vocal" }, secondRoom);
 
     const signals = Object.fromEntries(["ready", "guildCreate", "guildDelete", "voiceStateUpdate", "voiceStateUpdateBatch"].map(name => [name, name]));
-    const handlers = new Map(), toasts = [], reads = [], settings = {};
-    let beforeRead, onSwitch, onUnload, schema, currentAccount = account, currentChannel = dm;
+    const handlers = new Map(), toasts = [], reads = [], settings = {}, timers = [];
+    let beforeRead, onSwitch, onUnload, schema, currentAccount = account, currentChannel = dm, currentGuild, time = 0;
     const module = registerVoiceJoinMessages({
         messages,
         ui: {
-            currentPlace: () => ({ currentUserId: currentAccount, channelId: currentChannel }),
+            currentPlace: () => ({ currentUserId: currentAccount, channelId: currentChannel, guildId: currentGuild }),
             toast: value => toasts.push(value)
         },
         settings: { define(spec) {
@@ -73,13 +73,21 @@ function fixture(t, options = {}, messages) {
         } },
         gateway: signals,
         hook(signal, handler) { handlers.set(signal, handler.after); },
+        sleep(ms) { return new Promise(resolve => timers.push({ ms, resolve })); },
         onAccountSwitch(fn) { onSwitch = fn; },
         onUnload(fn) { onUnload = fn; }
-    }, { enabled: true, ...options });
+    }, { enabled: true, ...options }, () => time);
     const dispatch = (name, value, ok = true) => handlers.get(name)?.(value, ok);
     return {
         module, toasts, reads, room, direct, friendship, dispatch, schema, member,
-        navigate(id) { currentChannel = id; },
+        navigate(id, guild) { currentChannel = id; currentGuild = guild; },
+        timers,
+        async tick(elapsed = 1_000) {
+            time += elapsed;
+            const timer = timers.shift();
+            if (timer) { assert.equal(timer.ms, 1_000); timer.resolve(); }
+            await setImmediate();
+        },
         switchTo(id) { currentAccount = id; onSwitch(id); },
         stop() { onUnload(); },
         hold(fn) { beforeRead = fn; },
@@ -109,6 +117,109 @@ test("a local-only row replaces the toast for an observed friend in the exact op
     await f.update(friend, channel);
     assert.equal(rows.length, 1);
     assert.equal(f.toasts.length, 1);
+});
+
+test("the optional inbox defers a verified arrival until its own DM opens, preserving the latest participant list", async t => {
+    const rows = [];
+    const f = fixture(t, { allowedFriends: friend }, { addLocal(...args) { rows.push(args); } });
+    assert.equal(f.schema.voiceJoinMessagesRecent.default, false);
+    f.set("voiceJoinMessagesRecent", true);
+    f.navigate(channel, server);
+    f.member(other, { nick: "Jo" });
+    await f.start();
+    await f.update(friend, channel);
+    await f.update(other, channel);
+    assert.deepEqual(f.reads, []);
+    assert.equal(f.timers.length, 1);
+    f.navigate(secondRoom);
+    await f.tick();
+    await f.tick();
+    assert.equal(f.reads.length, 1);
+    assert.deepEqual(rows, []);
+    f.navigate(dm);
+    await f.tick();
+    assert.deepEqual(rows, [[dm, "Mina a rejoint « Salon vocal ». Avec Jo.", { author: "Midnightcord · Vocal" }]]);
+    assert.deepEqual(f.toasts, []);
+    assert.equal(f.timers.length, 0);
+    await f.update(friend, channel);
+    assert.equal(rows.length, 1);
+    await f.update(friend, null);
+    await f.update(friend, channel);
+    assert.equal(rows.length, 2);
+    assert.equal(f.timers.length, 0);
+});
+
+test("only explicit non-ignored friends with a proved transition can create a deferred arrival", async t => {
+    for (const reason of ["blank", "ignored", "unlisted", "same", "moving", "initial", "disabled", "failed"]) {
+        const f = fixture(t, { allowedFriends: reason === "blank" ? "" : reason === "unlisted" ? other : friend,
+            ignoredFriends: reason === "ignored" ? friend : "" });
+        if (reason !== "disabled") f.set("voiceJoinMessagesRecent", true);
+        f.navigate(channel, server);
+        if (reason === "initial") f.dispatch("ready", ready);
+        else await f.start(reason === "moving" ? [voice(friend, secondRoom)] : []);
+        f.dispatch("voiceStateUpdateBatch", { guild_id: server,
+            voice_states: [voice(friend, channel), ...(reason === "same" ? [voice(account, channel)] : [])]
+        }, reason !== "failed");
+        await setImmediate();
+        assert.deepEqual(f.timers, [], reason);
+        assert.deepEqual(f.reads, [], reason);
+        assert.deepEqual(f.toasts, [], reason);
+    }
+});
+
+test("deferred arrivals expire, track departures and lose authority on private, room or account changes", async t => {
+    for (const reason of ["expired", "left", "moved", "same", "guild", "account", "ready", "settings", "stop",
+        "group", "blocked", "redacted", "hidden", "denied", "malformed"]) {
+        const f = fixture(t, { allowedFriends: friend });
+        f.set("voiceJoinMessagesRecent", true);
+        f.navigate(channel, server);
+        await f.start();
+        await f.update(friend, channel);
+        assert.equal(f.timers.length, 1);
+        if (reason === "left") await f.update(friend, null);
+        if (reason === "moved") await f.update(friend, secondRoom);
+        if (reason === "same") await f.update(account, channel);
+        if (reason === "guild") f.dispatch("guildDelete", { id: server });
+        if (reason === "account") { f.switchTo(other); f.switchTo(account); }
+        if (reason === "ready") f.dispatch("ready", ready);
+        if (reason === "settings") f.set("voiceJoinMessagesIgnored", friend);
+        if (reason === "stop") f.stop();
+        if (reason === "group") f.direct({ type: 3 });
+        if (reason === "redacted") f.direct({ recipients: [{ id: friend, redacted: true }] });
+        if (reason === "blocked") f.friendship({ type: 2 });
+        if (reason === "hidden") f.room({ hidden: true });
+        if (reason === "denied") f.room({ permission_overwrites: [{ id: account, type: 1, allow: "0", deny: view }] });
+        if (reason === "malformed") f.dispatch("voiceStateUpdate", { guild_id: server, user_id: friend });
+        f.navigate(dm);
+        await f.tick(reason === "expired" ? 300_000 : 1_000);
+        assert.deepEqual(f.toasts, [], reason);
+        f.stop();
+        await f.tick();
+        assert.deepEqual(f.timers, [], reason);
+    }
+});
+
+test("a delayed access check cannot publish to the wrong DM or restore a cancelled arrival", async t => {
+    for (const reason of ["changed", "cancelled", "expired"]) {
+        const rows = [];
+        const f = fixture(t, { allowedFriends: friend }, { addLocal(...args) { rows.push(args); } });
+        f.set("voiceJoinMessagesRecent", true);
+        f.navigate(channel, server);
+        await f.start();
+        await f.update(friend, channel);
+        const released = Promise.withResolvers();
+        f.hold(args => args.length === 11 ? released.promise : undefined);
+        f.navigate(dm);
+        await f.tick();
+        assert.equal(f.reads.at(-1).length, 11);
+        if (reason === "changed") f.navigate(secondRoom);
+        if (reason === "cancelled") await f.update(friend, null);
+        if (reason === "expired") await f.tick(300_000);
+        released.resolve();
+        await setImmediate();
+        assert.deepEqual(rows, [], reason);
+        assert.deepEqual(f.toasts, [], reason);
+    }
 });
 
 test("Markdown in cached names cannot turn the local row into a link or mention", async t => {

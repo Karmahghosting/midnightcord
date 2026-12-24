@@ -16,6 +16,7 @@ type Text = { type: "text"; title: string; default: string; maxLength: number; o
 type Settings = {
     voiceJoinMessagesEnabled: Switch;
     voiceJoinMessagesInline?: Switch;
+    voiceJoinMessagesRecent?: Switch;
     voiceJoinMessagesSameRoom: Switch;
     voiceJoinMessagesShowMembers: Switch;
     voiceJoinMessagesShowMemberCount: Switch;
@@ -25,6 +26,7 @@ type Settings = {
 type Values = {
     readonly voiceJoinMessagesEnabled: boolean;
     readonly voiceJoinMessagesInline?: boolean;
+    readonly voiceJoinMessagesRecent?: boolean;
     readonly voiceJoinMessagesSameRoom: boolean;
     readonly voiceJoinMessagesShowMembers: boolean;
     readonly voiceJoinMessagesShowMemberCount: boolean;
@@ -47,6 +49,7 @@ interface Host {
     stores?: MessageLogStores;
     gateway?: Partial<Record<Signal, unknown>>;
     hook?(signal: unknown, handler: { after(payload: unknown, ok: boolean): void; }): void;
+    sleep?(milliseconds: number): Promise<void>;
     onAccountSwitch?(handler: (accountId: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
     ui: {
@@ -58,6 +61,15 @@ interface Host {
 type PrivateDm = MessageLogPlace & { guildId: null; };
 type Voice = { user: string; channel: string | null; guild: string; };
 type VoiceWitness = { friend?: string | null; self?: string | null; pending?: object; roster?: Map<string, string>; };
+type Arrival = Voice & { channel: string; };
+type DeferredGuild = Pick<VoiceWitness, "self" | "roster"> & { tracked: Map<string, string | null>; };
+type DeferredInbox = {
+    account: string;
+    friends: Set<string>;
+    guilds: Map<string, DeferredGuild>;
+    waiting: Map<string, Arrival & { time: number; }>;
+    watching: boolean;
+};
 type Session = {
     dm: PrivateDm;
     friend?: string;
@@ -71,6 +83,7 @@ const title = "Alertes de connexion vocale dans les DM";
 const maxGuilds = 64;
 const maxVoiceRows = 512;
 const maxNames = 4;
+const arrivalLifetime = 5 * 60_000;
 const viewChannel = 1n << 10n;
 const peerSql = verifiedPrivateLogChannel + ', dm_peer AS ('
     + " SELECT JSON_EXTRACT(doc, '$.recipients[0].id') AS id,"
@@ -80,6 +93,10 @@ const peerSql = verifiedPrivateLogChannel + ', dm_peer AS ('
     + " AND JSON_TYPE(doc, '$.recipients') = 'array' AND JSON_ARRAY_LENGTH(doc, '$.recipients') = 1"
     + " AND JSON_TYPE(doc, '$.recipients[0].id') = 'text'"
     + " AND JSON_EXTRACT(doc, '$.recipients[0].id') <> ?1"
+    + " AND COALESCE(JSON_TYPE(doc, '$.recipients[0].deleted'), 'null') IN ('null', 'false')"
+    + " AND COALESCE(JSON_TYPE(doc, '$.recipients[0].deleted_at'), 'null') = 'null'"
+    + " AND COALESCE(JSON_TYPE(doc, '$.recipients[0].redacted'), 'null') IN ('null', 'false')"
+    + " AND COALESCE(JSON_TYPE(doc, '$.recipients[0].unavailable'), 'null') IN ('null', 'false')"
     + " AND COALESCE(JSON_TYPE(doc, '$.hidden'), 'null') IN ('null', 'false')"
     + "), relationship_docs AS (SELECT " + logCacheDocument + " AS doc FROM relationships CROSS JOIN dm_peer"
     + " WHERE relationships.k IN (dm_peer.id, SUBSTR('00000000000000000000' || dm_peer.id, -20)) LIMIT 2)"
@@ -195,10 +212,12 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
     const toast = ui.toast?.bind(ui);
     const hook = host.hook.bind(host);
     const sql = stores.sql.bind(stores);
+    const sleep = host.sleep?.bind(host);
     let active = true;
     let selectedAccount: string | null | undefined;
     let readyAccount: string | undefined;
     let session: Session | undefined;
+    let inbox: DeferredInbox | undefined;
     let detailsEpoch = 0;
     const allowedDefault = defaults.allowedFriends ?? "";
     const ignoredDefault = defaults.ignoredFriends ?? "";
@@ -210,6 +229,10 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
         ...(addLocal && toast && { voiceJoinMessagesInline: {
             type: "switch" as const, title: "Afficher les arrivées dans le MP ouvert, uniquement sur cet appareil", default: true,
             onChange: refresh
+        } }),
+        ...(sleep && { voiceJoinMessagesRecent: {
+            type: "switch" as const, title: "Amis autorisés uniquement · signaler les arrivées des 5 dernières minutes à l’ouverture du MP",
+            default: false, onChange: refresh
         } }),
         voiceJoinMessagesSameRoom: {
             type: "switch", title: "Afficher aussi les arrivées dans mon propre vocal", default: defaults.friendDirectMessagesSelf === true, onChange: refresh
@@ -232,7 +255,7 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
         }
     });
 
-    function refresh() { session = undefined; }
+    function refresh() { session = undefined; inbox = undefined; }
 
     function wantsDetails() { return settings.voiceJoinMessagesShowMembers || settings.voiceJoinMessagesShowMemberCount; }
 
@@ -240,6 +263,9 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
         detailsEpoch++;
         if (session && !wantsDetails()) {
             for (const voice of session.guilds.values()) voice.roster = undefined;
+        }
+        if (inbox && !wantsDetails()) {
+            for (const voice of inbox.guilds.values()) voice.roster = undefined;
         }
     }
 
@@ -303,13 +329,12 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
         return state;
     }
 
-    async function notice(expected: Session, state: VoiceWitness, joined: Voice & { channel: string; }, ticket: object) {
-        const scope = { accountId: expected.dm.accountId, guildId: joined.guild, channelId: joined.channel };
+    async function notice(place: PrivateDm, state: VoiceWitness, joined: Arrival, valid: () => boolean) {
+        const scope = { accountId: place.accountId, guildId: joined.guild, channelId: joined.channel };
         const args = logScopeArgs(scope);
-        const dm = logScopeArgs(expected.dm, true);
+        const dm = logScopeArgs(place, true);
         if (!args || !dm) return;
-        const stillJoining = () => current(expected) && expected.guilds.get(joined.guild) === state && state.pending === ticket
-            && state.friend === joined.channel && (settings.voiceJoinMessagesSameRoom === true
+        const stillJoining = () => valid() && sameLogScope(place, foreground()) && (settings.voiceJoinMessagesSameRoom === true
                 || (state.self !== undefined && state.self !== joined.channel));
         const detailsTicket = detailsEpoch;
         const roster = wantsDetails() ? participantsInRoom(state, joined) : undefined;
@@ -337,7 +362,7 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
             }
             if (addLocal && settings.voiceJoinMessagesInline !== false) {
                 try {
-                    addLocal(expected.dm.channelId, announcement(plainLabel), { author: "Midnightcord · Vocal" });
+                    addLocal(place.channelId, announcement(plainLabel), { author: "Midnightcord · Vocal" });
                     return;
                 } catch {
                     // Some desktop builds expose addLocal before MESSAGE_CREATE is available.
@@ -346,19 +371,103 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
             }
             toast?.(announcement(label => label));
         } catch { }
-        finally { if (state.pending === ticket) state.pending = undefined; }
+    }
+
+    // Keep an arrival in memory until its existing DM is actually on screen. The host can
+    // drop local rows in unloaded conversations and has no account-targeted addLocal overload.
+    function deferred() {
+        if (!sleep || settings.voiceJoinMessagesRecent !== true || !readyAccount) return;
+        try {
+            if (where().currentUserId !== readyAccount) { refresh(); return; }
+        } catch { refresh(); return; }
+        if (inbox) return inbox;
+        const only = parseVoiceJoinFriends(settings.voiceJoinMessagesAllowed);
+        const ignored = parseVoiceJoinFriends(settings.voiceJoinMessagesIgnored);
+        if (!only?.size || !ignored) return;
+        const friends = new Set([...only].filter(id => id !== readyAccount && !ignored.has(id)));
+        if (friends.size) return inbox = { account: readyAccount, friends, guilds: new Map(), waiting: new Map(), watching: false };
+    }
+
+    function clearGuild(guild: string) {
+        session?.guilds.delete(guild);
+        if (!inbox) return;
+        inbox.guilds.delete(guild);
+        for (const [user, arrival] of inbox.waiting) if (arrival.guild === guild) inbox.waiting.delete(user);
+    }
+
+    function fresh(time: number) {
+        const age = now() - time;
+        return age >= 0 && age < arrivalLifetime;
+    }
+
+    async function showWhenOpen(expected: DeferredInbox) {
+        if (!sleep || expected.watching || !expected.waiting.size) return;
+        expected.watching = true;
+        let lastDm: string | undefined, friend: string | undefined;
+        try {
+            while (inbox === expected && expected.waiting.size) {
+                if (where().currentUserId !== expected.account) return refresh();
+                for (const [user, row] of expected.waiting) if (!fresh(row.time)) expected.waiting.delete(user);
+                if (!expected.waiting.size) break;
+                const dm = foreground();
+                if (dm?.channelId !== lastDm) {
+                    lastDm = dm?.channelId;
+                    friend = dm && await readFriend(dm);
+                }
+                if (inbox !== expected) return;
+                const arrival = friend && expected.waiting.get(friend);
+                if (dm && arrival && sameLogScope(dm, foreground())) {
+                    const state = expected.guilds.get(arrival.guild);
+                    const valid = () => inbox === expected && expected.waiting.get(arrival.user) === arrival && fresh(arrival.time)
+                        && state?.tracked.get(arrival.user) === arrival.channel;
+                    if (state && valid()) await notice(dm, state, arrival, valid);
+                    if (expected.waiting.get(arrival.user) === arrival) expected.waiting.delete(arrival.user);
+                }
+                if (expected.waiting.size && inbox === expected) await sleep(1_000);
+            }
+        } catch {
+            if (inbox === expected) refresh();
+        } finally { expected.watching = false; }
+    }
+
+    function applyRoster(state: VoiceWitness | undefined, row: Voice) {
+        if (!state?.roster) return;
+        if (row.channel === null) state.roster.delete(row.user);
+        else if (state.roster.has(row.user) || state.roster.size < maxVoiceRows) state.roster.set(row.user, row.channel);
+        else state.roster = undefined;
+    }
+
+    function trackArrivals(expected: DeferredInbox, values: Voice[]) {
+        for (const row of values) {
+            let state = expected.guilds.get(row.guild);
+            if (!state && expected.guilds.size < maxGuilds && (expected.friends.has(row.user) || row.user === expected.account)) {
+                expected.guilds.set(row.guild, state = { tracked: new Map() });
+            }
+            if (!state) continue;
+            applyRoster(state, row);
+            if (row.user === expected.account) state.self = row.channel;
+        }
+        for (const row of values) {
+            if (!expected.friends.has(row.user)) continue;
+            const state = expected.guilds.get(row.guild);
+            if (!state || state.tracked.get(row.user) === row.channel) continue;
+            const previous = state.tracked.get(row.user);
+            state.tracked.set(row.user, row.channel);
+            if (expected.waiting.get(row.user)?.guild === row.guild) expected.waiting.delete(row.user);
+            if (previous !== null || !row.channel || (settings.voiceJoinMessagesSameRoom !== true
+                && (state.self === undefined || state.self === row.channel))) continue;
+            expected.waiting.set(row.user, { ...row, channel: row.channel, time: now() });
+        }
+        void showWhenOpen(expected);
     }
 
     function observeChanges(values: Voice[]) {
+        const queue = deferred();
+        if (queue) return trackArrivals(queue, values);
         observe((expected, friend) => {
             // Apply the whole batch before capturing any participants for an arrival.
             for (const row of values) {
-                const state = expected.guilds.get(row.guild);
-                if (state?.roster) {
-                    if (row.channel === null) state.roster.delete(row.user);
-                    else if (state.roster.has(row.user) || state.roster.size < maxVoiceRows) state.roster.set(row.user, row.channel);
-                    else state.roster = undefined;
-                }
+                applyRoster(expected.guilds.get(row.guild), row);
                 if (row.user === expected.dm.accountId) {
                     const state = witness(expected, row.guild);
                     if (state) state.self = row.channel;
@@ -374,7 +483,9 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
                 if (previous !== null || !row.channel || (settings.voiceJoinMessagesSameRoom !== true
                     && (state.self === undefined || state.self === row.channel))) continue;
                 const ticket = state.pending = {};
-                void notice(expected, state, { ...row, channel: row.channel }, ticket);
+                void notice(expected.dm, state, { ...row, channel: row.channel }, () => current(expected)
+                    && expected.guilds.get(row.guild) === state && state.pending === ticket && state.friend === row.channel
+                ).finally(() => { if (state.pending === ticket) state.pending = undefined; });
             }
         });
     }
@@ -398,9 +509,18 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
         const event = object(value);
         const guild = event?.id;
         if (!isSnowflake(guild)) return;
-        if (event?.unavailable === true) { session?.guilds.delete(guild); return; }
+        if (event?.unavailable === true) return clearGuild(guild);
         const baseline = states(event?.voice_states, guild);
-        if (!baseline || baseline.some(row => row.channel === null)) { session?.guilds.delete(guild); return; }
+        if (!baseline || baseline.some(row => row.channel === null)) return clearGuild(guild);
+        const queue = deferred();
+        if (queue) {
+            clearGuild(guild);
+            if (queue.guilds.size >= maxGuilds) return;
+            const roster = new Map(baseline.flatMap(({ user, channel }) => channel === null ? [] : [[user, channel]]));
+            const tracked = new Map([...queue.friends].map(user => [user, roster.get(user) ?? null]));
+            queue.guilds.set(guild, { tracked, self: roster.get(queue.account) ?? null, roster: wantsDetails() ? roster : undefined });
+            return;
+        }
         observe((expected, friend) => {
             if (!expected.guilds.has(guild) && expected.guilds.size >= maxGuilds) return;
             expected.guilds.set(guild, {
@@ -413,12 +533,17 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
     });
     listen("guildDelete", value => {
         const guild = object(value)?.id;
-        if (isSnowflake(guild)) session?.guilds.delete(guild);
+        if (isSnowflake(guild)) clearGuild(guild);
     });
     listen("voiceStateUpdate", value => {
         const row = voice(value);
         if (row) observeChanges([row]);
-        else if (session) {
+        else if (inbox) {
+            const event = object(value);
+            const guild = event?.guild_id;
+            if (isSnowflake(guild)) clearGuild(guild);
+            else if (!isSnowflake(event?.user_id) || inbox.friends.has(event.user_id) || event.user_id === inbox.account) refresh();
+        } else if (session) {
             const event = object(value);
             const guild = event?.guild_id;
             if (isSnowflake(guild)) {
@@ -438,14 +563,14 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
     listen("voiceStateUpdateBatch", value => {
         const batch = object(value);
         const guild = batch?.guild_id;
-        if (guild != null && !isSnowflake(guild)) return;
+        if (guild != null && !isSnowflake(guild)) return refresh();
         const values = states(Array.isArray(value) ? value : batch?.voice_states, guild ?? undefined);
         if (values) observeChanges(values);
-        else if (isSnowflake(guild)) session?.guilds.delete(guild);
+        else if (isSnowflake(guild)) clearGuild(guild);
         else refresh();
     });
     host.onAccountSwitch(accountId => { selectedAccount = accountId; readyAccount = undefined; refresh(); });
     host.onUnload(() => { active = false; readyAccount = undefined; refresh(); });
 
-    return { title: "VoiceJoinMessages", description: "Signale localement les arrivées vocales vérifiées de l’ami dont le MP est affiché.", refresh };
+    return { title: "VoiceJoinMessages", description: "Signale les arrivées vocales dans le MP de ton ami, avec un rappel facultatif à son ouverture.", refresh };
 }
