@@ -12,7 +12,7 @@ type Section = { type: "buttons"; buttons: Button[]; }
     | { type: "text"; text: string; };
 type Page = { revoke(): void; };
 type Action = { label: string; keywords: string; run(): unknown; };
-type SettingsButton = { type?: string; title?: string; onPress?: () => unknown; };
+type SettingsButton = { type?: string; title?: string; onPress?: () => unknown; inToolbox?(): boolean; };
 
 interface Host {
     settings: { define(schema: {
@@ -38,6 +38,7 @@ const actionSettings = [
     ["commandPaletteCalculatorOpen", "calculatrice calcul equation math"],
     ["midnightcordPlugins", "parametres reglages options modules extensions plugins"],
     ["serverSearchOpen", "ouvrir aller serveur recherche navigation"],
+    ["spotifyActivityToggleManage", "spotify ecoute visibilite activite statut"],
     ["midnightcordCloud", "sauvegarde synchroniser cloud compte"],
     ["midnightcordGifTeams", "partage favoris gifs dossier equipe"],
     ["themeLibraryInstalled", "apparence themes installes"],
@@ -52,6 +53,7 @@ export function commandPaletteActions(settings: Record<string, SettingsButton | 
         if (key === "midnightcordPlugins" && !showPlugins) return [];
         const button = settings[key];
         if (button?.type !== "button" || typeof button.title !== "string" || typeof button.onPress !== "function") return [];
+        if (button.inToolbox && !button.inToolbox()) return [];
         const { title: label, onPress: run } = button;
         return [{ label, keywords, run }];
     });

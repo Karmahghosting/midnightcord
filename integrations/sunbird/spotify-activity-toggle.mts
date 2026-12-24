@@ -9,14 +9,17 @@ type Switch = { type: "switch"; title: string; default: boolean; onChange(): voi
 type Context = { currentUserId?: string | null; };
 type Visual = { label: string; icon: string; tint: number | null; };
 type Button = (() => void) & { update(visual: Visual): void; };
-type View = { panel: boolean; button?: Button; shown?: { account: string; visible: boolean; }; busy?: boolean; };
+type View = {
+    panel: boolean; button?: Button; shown?: { account: string; visible: boolean; };
+    busy?: boolean; refreshPending?: boolean; revision: number;
+};
 type Defaults = { enabled?: boolean; location?: "PANEL" | "TOOLBOX"; showAccountButton?: boolean; };
 
 interface Host {
     settings: { define(schema: {
         spotifyActivityToggleEnabled: Switch;
         spotifyActivityToggleShowAccountButton: Switch;
-        spotifyActivityToggleManage: { type: "button"; title: string; onPress(): void; };
+        spotifyActivityToggleManage: { type: "button"; title: string; onPress(): void; inToolbox(): boolean; };
     }): { readonly spotifyActivityToggleEnabled: boolean; readonly spotifyActivityToggleShowAccountButton: boolean; }; };
     discord?: {
         foregroundUser?(): string | null;
@@ -31,6 +34,8 @@ interface Host {
     };
     onAccountSwitch?(handler: (account: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
+    gateway?: { ready?: unknown; };
+    hook?(signal: unknown, handler: { after(payload: unknown, ok: boolean): void; }): void;
 }
 
 const manageLabel = "Gérer la visibilité de mon activité Spotify";
@@ -67,10 +72,13 @@ export function registerSpotifyActivityToggle(host: Host, defaults: Defaults = {
             default: defaults.enabled === true, onChange: refresh
         },
         spotifyActivityToggleShowAccountButton: {
-            type: "switch", title: "Afficher le bouton Spotify près du micro",
+            type: "switch", title: "Afficher Spotify près du micro ou, si désactivé, dans les outils Midnightcord",
             default: defaults.showAccountButton ?? defaults.location !== "TOOLBOX", onChange: refresh
         },
-        spotifyActivityToggleManage: { type: "button", title: manageLabel, onPress: manage }
+        spotifyActivityToggleManage: {
+            type: "button", title: manageLabel, onPress: manage,
+            inToolbox: () => !!mounted && !mounted.button && !!account()
+        }
     });
 
     function account() {
@@ -91,7 +99,8 @@ export function registerSpotifyActivityToggle(host: Host, defaults: Defaults = {
     }
 
     async function run(view: View, owner: string, action: "read" | "panel" | "manage") {
-        const current = () => mounted === view && account() === owner;
+        const revision = view.revision;
+        const current = () => mounted === view && account() === owner && view.revision === revision;
         if (view.busy || writing.has(owner) || !current()) return;
         const previous = view.shown?.account === owner ? view.shown.visible : undefined;
         view.busy = true;
@@ -133,7 +142,13 @@ export function registerSpotifyActivityToggle(host: Host, defaults: Defaults = {
             if (!current()) return;
             display(view, owner);
             if (action !== "read") notify("Impossible de vérifier l’activité Spotify. Vérifie la connexion du compte à Discord.");
-        } finally { view.busy = false; }
+        } finally {
+            view.busy = false;
+            if (view.refreshPending && mounted === view && account() === owner) {
+                view.refreshPending = false;
+                void run(view, owner, "read");
+            }
+        }
     }
 
     function manage() {
@@ -147,7 +162,7 @@ export function registerSpotifyActivityToggle(host: Host, defaults: Defaults = {
         if (enabled && mounted?.panel === panel) return;
         unmount();
         if (!enabled) return;
-        const view: View = { panel };
+        const view: View = { panel, revision: 0 };
         mounted = view;
         if (!panel || !ui?.addAccountButton) return;
         try {
@@ -173,6 +188,23 @@ export function registerSpotifyActivityToggle(host: Host, defaults: Defaults = {
         try { previous?.button?.(); } catch { }
     }
 
+    function observeReady(signal: unknown) {
+        if (signal == null || typeof host.hook !== "function") return;
+        try {
+            host.hook(signal, { after(payload, ok) {
+                const view = mounted;
+                const owner = account();
+                if (!view || !owner || ok !== true || !payload || typeof payload !== "object") return;
+                if ((payload as { user?: { id?: string; }; }).user?.id !== owner || writing.has(owner)) return;
+                view.revision++;
+                display(view, owner);
+                if (view.busy) view.refreshPending = true;
+                else if (view.button) void run(view, owner, "read");
+            } });
+        } catch { }
+    }
+
+    observeReady(host.gateway?.ready);
     host.onAccountSwitch(id => { expected = id; unmount(); refresh(); });
     host.onUnload(() => { active = false; unmount(); });
     refresh();

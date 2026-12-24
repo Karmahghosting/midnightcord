@@ -658,6 +658,9 @@ export function readPortableSetting(settings, field) {
     if (field.group && !Object.hasOwn(settings, field.group)) return;
     const source = field.group ? settings[field.group] : settings;
     if (!isRecord(source)) return;
+    if (field.key === "spotifyActivityToggleShowAccountButton" && !Object.hasOwn(source, field.option)
+        && Object.hasOwn(source, "location") && (source.location === "PANEL" || source.location === "TOOLBOX"))
+        return source.location === "PANEL";
     const raw = Object.hasOwn(source, field.option) ? source[field.option]
         : field.legacyOption && Object.hasOwn(source, field.legacyOption) ? source[field.legacyOption] : undefined;
     return field.key === urlPatternField.key ? (readNativeUrlPatterns(raw) ?? readClassicUrlPatterns(raw))?.serialized : raw;

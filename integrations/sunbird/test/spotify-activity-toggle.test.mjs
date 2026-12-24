@@ -14,7 +14,7 @@ const show = "Afficher mon activité Spotify";
 
 function fixture(defaults = { enabled: true }, { panel = true } = {}) {
     const accounts = new Map([[owner, true], [other, false]]);
-    const settings = {}, reads = [], writes = [], buttons = [], notices = [], choices = [];
+    const settings = {}, reads = [], writes = [], buttons = [], notices = [], choices = [], hooks = [];
     const state = { user: owner, foreground: owner, answer: 0 };
     let schema, switched, unload;
     const plugin = registerSpotifyActivityToggle({
@@ -53,11 +53,13 @@ function fixture(defaults = { enabled: true }, { panel = true } = {}) {
             async choose(options) { choices.push(options); return state.answer; },
             toast: text => notices.push(text)
         },
+        gateway: { ready: "READY" },
+        hook(signal, handler) { hooks.push([signal, handler]); },
         onAccountSwitch(fn) { switched = fn; },
         onUnload(fn) { unload = fn; }
     }, defaults);
     return {
-        accounts, settings, state, reads, writes, buttons, notices, choices, schema, plugin, unload,
+        accounts, settings, state, reads, writes, buttons, notices, choices, schema, plugin, unload, hooks,
         button: () => buttons.at(-1),
         switchTo(id) { state.foreground = state.user = id; switched(id); },
         set(key, enabled) { settings[key] = enabled; schema[key].onChange(); },
@@ -230,4 +232,31 @@ test("refusal or rejection is not retried or announced as a successful write", a
 
 test("no registration on an older SDK", () => {
     assert.equal(registerSpotifyActivityToggle({ discord: {} }), undefined);
+});
+
+test("READY of the active account re-reads the visibility once, other accounts are ignored", async () => {
+    const f = fixture();
+    f.plugin.refresh();
+    await setImmediate();
+    assert.equal(f.reads.length, 1);
+    const [[signal, handler]] = f.hooks;
+    assert.equal(signal, "READY");
+    handler.after({ user: { id: other } }, true);
+    handler.after({ user: { id: owner } }, false);
+    await setImmediate();
+    assert.equal(f.reads.length, 1);
+    f.accounts.set(owner, false);
+    handler.after({ user: { id: owner } }, true);
+    await setImmediate();
+    assert.deepEqual(f.reads, [owner, owner]);
+    assert.equal(f.button().label, show);
+    let release;
+    f.state.readGate = new Promise(resolve => { release = resolve; });
+    handler.after({ user: { id: owner } }, true);
+    handler.after({ user: { id: owner } }, true);
+    f.state.readGate = undefined;
+    release();
+    await setImmediate();
+    await setImmediate();
+    assert.equal(f.reads.length, 4);
 });
