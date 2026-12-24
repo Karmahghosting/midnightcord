@@ -19,7 +19,7 @@ const voiceAccess = (1n << 20n) | (1n << 10n);
 const key = (server, id) => server.padStart(20, "0") + ":" + id.padStart(20, "0");
 const menuContext = { id: channel, channelId: channel, guildId: guild, currentUserId: account, target: "channel" };
 
-function fixture(t, { enabled = true, support = true, holdPermissions, openUrl } = {}) {
+function fixture(t, { enabled = true, support = true, holdPermissions, openUrl, join, autoJoin } = {}) {
     const database = new DatabaseSync(":memory:");
     t.after(() => database.close());
     database.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB);"
@@ -49,13 +49,15 @@ function fixture(t, { enabled = true, support = true, holdPermissions, openUrl }
     const hooks = new Map();
     const accountSwitch = [];
     const unloads = [];
-    const prefs = { waitForSlotEnabled: enabled };
+    const joins = [];
+    const prefs = { waitForSlotEnabled: enabled, ...(join && { waitForSlotAutoJoin: autoJoin === true }) };
     let place = { currentUserId: account, guildId: guild };
     let render;
     let schema;
     let clock = 0;
     const feature = registerWaitForSlot({
         platform: "windows",
+        ...(join && { discord: { async voice(...args) { joins.push(args); return join(...args); } } }),
         ui: {
             supportsVisibleChannelDecorationContext: support,
             currentPlace: () => ({ ...place }),
@@ -82,7 +84,7 @@ function fixture(t, { enabled = true, support = true, holdPermissions, openUrl }
         onUnload(fn) { unloads.push(fn); }
     }, { enabled }, () => clock);
     return {
-        feature, menus, notices, dismissed, toasts, queries, room, guildRecord,
+        feature, menus, notices, dismissed, toasts, queries, room, guildRecord, joins, get schema() { return schema; },
         get menu() { return menus.findLast(item => item.label === "Attendre une place en vocal" && !item.closed); },
         get leave() { return menus.findLast(item => item.label === "Annuler l’attente dans ce salon" && !item.closed); },
         enable(next) { prefs.waitForSlotEnabled = next; schema.waitForSlotEnabled.onChange(); },
@@ -320,4 +322,46 @@ test("the temporary room offer is dismissed on expiry or when leaving the server
         await setImmediate();
         assert.deepEqual(opened, []);
     }
+});
+
+async function freed(f) {
+    await seed(f);
+    f.press();
+    await setImmediate();
+    f.observe("voice", voice(member, null));
+    await f.tick();
+    await setImmediate();
+}
+
+test("with a voice host the banner joins the room, and auto join skips the banner", async t => {
+    const f = fixture(t, { join: async () => {} });
+    assert.equal(f.schema.waitForSlotAutoJoin.default, false);
+    await freed(f);
+    assert.deepEqual(f.joins, []);
+    assert.equal(f.notices.length, 1);
+    assert.equal(f.notices[0].body, "Rejoindre Vocal développement.");
+    f.notices[0].onPress();
+    await setImmediate();
+    await setImmediate();
+    assert.deepEqual(f.joins, [["join", channel]]);
+    assert.match(f.toasts.at(-1), /Connexion à Vocal développement/);
+
+    const auto = fixture(t, { join: async () => {}, autoJoin: true });
+    await freed(auto);
+    assert.deepEqual(auto.joins, [["join", channel]]);
+    assert.deepEqual(auto.notices, []);
+    assert.match(auto.toasts.at(-1), /Place libre : connexion à Vocal développement/);
+});
+
+test("a failed auto join falls back to the banner and its link", async t => {
+    const opened = [];
+    const f = fixture(t, { join: async () => { throw new Error("not in build"); }, autoJoin: true, openUrl: url => opened.push(url) });
+    await freed(f);
+    assert.equal(f.joins.length, 1);
+    assert.equal(f.notices.length, 1);
+    f.notices[0].onPress();
+    await setImmediate();
+    await setImmediate();
+    assert.equal(f.joins.length, 2);
+    assert.deepEqual(opened, [`discord://-/channels/${guild}/${channel}`]);
 });

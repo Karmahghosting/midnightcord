@@ -16,7 +16,9 @@ type Switch = { type: "switch"; title: string; default: boolean; onChange(): voi
 type Button = { type: "button"; title: string; onPress(): void; };
 
 interface Host extends MemberVoiceCountHost {
-    settings: { define(schema: { waitForSlotEnabled: Switch; waitForSlotCancel: Button; }): { readonly waitForSlotEnabled: boolean; }; };
+    settings: { define(schema: { waitForSlotEnabled: Switch; waitForSlotCancel: Button; waitForSlotAutoJoin?: Switch; }):
+        { readonly waitForSlotEnabled: boolean; readonly waitForSlotAutoJoin?: boolean; }; };
+    discord?: { voice?(action: "join", channelId: string): Promise<void>; };
     ui: MemberVoiceCountHost["ui"] & {
         addMenuAction?(options: {
             target: "channel"; label: string; visible(context: MenuContext): boolean; onPress(context: MenuContext): void;
@@ -42,7 +44,7 @@ SELECT ${cachedChannelPermissionFields},
 ${cachePermissionChannel}
 AND JSON_TYPE(channel.doc, '$.user_limit') = 'integer' LIMIT 1`;
 
-export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; } = {}, now = Date.now) {
+export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; autoJoin?: boolean; } = {}, now = Date.now) {
     const { stores, ui } = host;
     if (typeof ui.currentPlace !== "function" || typeof ui.addMenuAction !== "function" || typeof ui.notify !== "function"
         || typeof stores?.sql !== "function" || typeof host.sleep !== "function" || typeof host.onUnload !== "function"
@@ -51,6 +53,7 @@ export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; }
     const addMenu = ui.addMenuAction.bind(ui);
     const notify = ui.notify.bind(ui);
     const navigate = ui.openUrl?.bind(ui);
+    const voice = typeof host.discord?.voice === "function" ? host.discord.voice.bind(host.discord) : undefined;
     const sql = stores.sql.bind(stores);
     const sleep = host.sleep.bind(host);
     const roster = createMemberVoiceCount(host, enabled, false);
@@ -65,7 +68,9 @@ export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; }
 
     const settings = host.settings.define({
         waitForSlotEnabled: { type: "switch", title, default: defaults.enabled === true, onChange: refresh },
-        waitForSlotCancel: { type: "button", title: "Annuler l’attente d’une place", onPress: cancelFromSettings }
+        waitForSlotCancel: { type: "button", title: "Annuler l’attente d’une place", onPress: cancelFromSettings },
+        ...(voice && { waitForSlotAutoJoin: { type: "switch" as const, title: "Rejoindre dès qu’une place se libère",
+            default: defaults.autoJoin === true, onChange() { } } })
     });
 
     function enabled() { return active && settings.waitForSlotEnabled === true; }
@@ -141,9 +146,33 @@ export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; }
         } catch { }
     }
 
-    function announce(expected: Request, room: Room) {
+    async function enter(scope: MessageLogScope, room: Room) {
+        const url = `discord://-/channels/${scope.guildId}/${scope.channelId}`;
+        if (voice) {
+            try {
+                await voice("join", scope.channelId);
+                toast(`Connexion à ${room.name}.`);
+                return;
+            } catch {
+                if (!navigate) return toast("Impossible de rejoindre ce salon vocal.");
+            }
+        }
+        navigate?.(url);
+    }
+
+    async function announce(expected: Request, room: Room) {
         const title = "Une place est libre en vocal";
-        if (!navigate) {
+        if (voice && settings.waitForSlotAutoJoin === true) {
+            offer = expected;
+            try {
+                await voice("join", expected.scope.channelId);
+                if (offer === expected) toast(`Place libre : connexion à ${room.name}.`);
+                return;
+            } catch {
+                if (offer !== expected || !inScope(expected)) return;
+            } finally { if (offer === expected) cancel(); }
+        }
+        if (!navigate && !voice) {
             notify({ title, body: `Tu peux rejoindre ${room.name} depuis la liste des salons.` });
             return;
         }
@@ -151,7 +180,7 @@ export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; }
         const began = now();
         const available = () => offer === expected && inScope(expected) && now() >= began && now() - began < offerTimeMs;
         let claimed = false;
-        dismiss = notify({ title, body: `Ouvrir ${room.name} dans Discord.`, durationMs: offerTimeMs, onPress() {
+        dismiss = notify({ title, body: voice ? `Rejoindre ${room.name}.` : `Ouvrir ${room.name} dans Discord.`, durationMs: offerTimeMs, onPress() {
             if (claimed || !available()) return;
             claimed = true;
             const { scope } = expected;
@@ -161,8 +190,7 @@ export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; }
                 if (!latest || latest.capacity !== room.capacity || !state || state.joined || state.count >= latest.capacity) {
                     return toast("Cette place n’est plus disponible.");
                 }
-                // A Discord channel link only navigates. Joining is still a native user action.
-                navigate(`discord://-/channels/${scope.guildId}/${scope.channelId}`);
+                return enter(scope, latest);
             }).catch(() => {
                 if (available()) toast("Impossible d’ouvrir ce salon vocal.");
             }).finally(() => { if (offer === expected) cancel(); });
@@ -201,7 +229,7 @@ export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; }
             const latest = roster?.occupancy(scope, scope.channelId);
             if (!latest || latest.joined) return;
             if (latest.count >= room.capacity) continue;
-            announce(expected, latestRoom);
+            await announce(expected, latestRoom);
             return;
         }
     }
@@ -243,5 +271,7 @@ export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; }
     host.onAccountSwitch(value => { account = isSnowflake(value) ? value : null; cancel(); });
     host.onUnload(() => { active = false; refresh(); });
     refresh();
-    return { title: "WaitForSlot", description: "Prévient quand une place se libère dans un salon vocal complet que tu as choisi.", refresh };
+    return { title: "WaitForSlot", description: voice
+        ? "Prévient ou connecte quand une place se libère dans un salon vocal complet que tu as choisi."
+        : "Prévient quand une place se libère dans un salon vocal complet que tu as choisi.", refresh };
 }
