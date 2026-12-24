@@ -2,6 +2,8 @@
 
 Sur Windows x64, la Suite Midnightcord propose **Recherche des salons vocaux** dans ses réglages lorsque Sunbird expose la liste native. Après activation, **Rechercher un salon vocal** est accessible dans les réglages, dans Backpack et dans l’en-tête du salon si celui-ci prend en charge les boutons de plugins. La recherche couvre les salons vocaux et les conférences affichés par Discord dans le serveur actif. Pour chercher dans une catégorie repliée, déplie-la avant d’ouvrir la recherche.
 
+L’option **Inclure les salons vus sur mes autres serveurs ces 10 dernières minutes** permet aussi de combiner le nom du salon et celui d’un serveur récent dans la recherche. Elle est désactivée par défaut. Une fois activée, elle mémorise uniquement en mémoire les identifiants des 256 dernières lignes affichées et leur date de passage. La recherche consulte jusqu’à huit autres serveurs et vérifie dans le cache du compte actif que tu peux toujours voir et rejoindre chaque salon. Les effectifs concernent le serveur actif. Désactiver l’option ou changer de compte efface cet historique.
+
 Choisir un résultat ouvre le salon dans Discord après une seconde vérification. Pour rejoindre la conversation, utilise le contrôle vocal de Discord.
 
 ## Sélecteur Discord

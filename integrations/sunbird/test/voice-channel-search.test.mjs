@@ -49,7 +49,8 @@ test("voice search accepts both forms of the name and disambiguates simplified l
 function fixture(t, { enabled = true, nativeProof = true, hasHeader = true, formatName, withRoster = false } = {}) {
     const database = new DatabaseSync(":memory:");
     t.after(() => database.close());
-    database.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB)");
+    database.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB);"
+        + "CREATE TABLE guilds(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE members(k TEXT PRIMARY KEY, v BLOB)");
     function add(table, key, value) {
         database.prepare("INSERT OR REPLACE INTO " + table + " VALUES (?, ?)").run(key, Buffer.from(JSON.stringify(value)));
     }
@@ -74,6 +75,7 @@ function fixture(t, { enabled = true, nativeProof = true, hasHeader = true, form
     const settings = {};
     let place = { currentUserId: account, channelId: current, guildId };
     const hooks = new Map(), unloads = [], switches = [];
+    let time = 0;
     let schema, header, headerRemovals = 0;
     const plugin = registerVoiceChannelSearch({
         platform: "windows",
@@ -83,7 +85,7 @@ function fixture(t, { enabled = true, nativeProof = true, hasHeader = true, form
             return settings;
         } },
         stores: { async sql(query, ...args) {
-            const bindings = { "?1": args[0], "?2": args[1], "?3": args[2] };
+            const bindings = Object.fromEntries(args.map((value, i) => [`?${i + 1}`, value]));
             const candidates = JSON.parse(args[1]).map(([id]) => id);
             reads.push({ candidates, plan: database.prepare("EXPLAIN QUERY PLAN " + query).all(bindings).map(row => row.detail) });
             return database.prepare(query).all(bindings);
@@ -113,7 +115,7 @@ function fixture(t, { enabled = true, nativeProof = true, hasHeader = true, form
         sleep(ms) { return new Promise(resolve => timers.push({ ms, resolve })); },
         onUnload(fn) { unloads.push(fn); },
         onAccountSwitch(fn) { switches.push(fn); }
-    }, { enabled }, formatName);
+    }, { enabled }, formatName, () => time);
     plugin?.refresh();
 
     function draw(id, actor = account) {
@@ -133,6 +135,9 @@ function fixture(t, { enabled = true, nativeProof = true, hasHeader = true, form
     }
     return {
         plugin, schema, header, opened, pages, reads, notices, observations, draw, wake, button, put, owner,
+        add,
+        advance(ms) { time += ms; },
+        recent(value) { settings.voiceChannelSearchRecent = value; schema.voiceChannelSearchRecent.onChange(); },
         labels: () => buttons().map(entry => entry.label),
         removeChannel(id) { database.prepare("DELETE FROM channels WHERE k = ?").run(freshKey(guildId, id)); },
         headerRemovals: () => headerRemovals,
@@ -316,4 +321,73 @@ test("declines rows when the cache owner differs from the foreground account", a
     await f.wake();
     assert.equal(f.pages.length, 0);
     assert.deepEqual(f.notices, ["Impossible de vérifier les salons vocaux du serveur actif."]);
+});
+
+function visitOtherServer(f) {
+    f.add("guilds", foreignGuild.padStart(20, "0"), {
+        properties: { id: foreignGuild, name: "Les étoiles", owner_id: foreignAccount },
+        roles: [{ id: foreignGuild, permissions: String((1n << 20n) | (1n << 10n)) }]
+    });
+    f.add("members", freshKey(foreignGuild, account), { user_id: account, guild_id: foreignGuild, roles: [] });
+    f.setPlace({ currentUserId: account, channelId: current, guildId: foreignGuild });
+    for (const id of [unobserved, hidden, synthetic, stage, mislabeled]) {
+        f.put(id, id === stage ? "Nébuleuse" : "Inaccessible", {
+            type: id === stage ? 13 : 2, guild_id: foreignGuild, hidden: id === hidden,
+            permission_overwrites: id === mislabeled ? [{ id: account, type: 1, allow: "0", deny: "1048576" }] : []
+        }, foreignGuild);
+    }
+    f.draw(stage);
+    f.draw(hidden);
+    f.draw(mislabeled);
+    f.draw(unobserved, foreignAccount);
+    f.observations.at(-1).render({ channelId: synthetic, currentUserId: account });
+    f.setPlace({ currentUserId: account, channelId: current, guildId });
+}
+
+test("recent search combines a server and room name only for verified, joinable rooms", async t => {
+    const f = fixture(t);
+    assert.equal(f.schema.voiceChannelSearchRecent.default, false);
+    f.recent(true);
+    visitOtherServer(f);
+    assert.deepEqual(f.reads, []);
+    f.header.onPress();
+    f.draw(voice);
+    await f.wake();
+    assert.deepEqual(f.labels(), ["Café du labo · Vocal", "Nébuleuse · Conférence · Les étoiles"]);
+    assert.deepEqual(f.reads[1].candidates.sort(), [stage, hidden, mislabeled].sort());
+    f.input().onSubmit("ETOILES neb");
+    assert.deepEqual(f.labels(), ["Nébuleuse · Conférence · Les étoiles"]);
+    const click = f.button(/Nébuleuse/).onPress;
+    click();
+    click();
+    await setImmediate();
+    assert.deepEqual(f.opened, [`discord://-/channels/${foreignGuild}/${stage}`]);
+    assert.deepEqual(f.reads[2].candidates, [stage]);
+});
+
+test("recent rooms expire and never open after permission, account or setting changes", async t => {
+    for (const reason of ["expired", "revoke", "role", "switch", "setting", "owner", "rename", "unload"]) {
+        const f = fixture(t);
+        f.recent(true);
+        visitOtherServer(f);
+        f.header.onPress();
+        await f.wake();
+        const click = f.button(/Nébuleuse/).onPress;
+        if (reason === "expired") f.advance(600_000);
+        if (reason === "revoke") f.add("members", freshKey(foreignGuild, account), { user_id: account, roles: [], pending: true });
+        if (reason === "role") f.emit("role-update", { guild_id: foreignGuild });
+        if (reason === "switch") { f.switchAccount(foreignAccount); f.switchAccount(account); }
+        if (reason === "setting") { f.recent(false); f.recent(true); }
+        if (reason === "owner") f.owner(foreignAccount);
+        if (reason === "rename") f.put(stage, "New", { type: 13, permission_overwrites: [] }, foreignGuild);
+        if (reason === "unload") f.unload();
+        click();
+        await setImmediate();
+        assert.deepEqual(f.opened, [], reason);
+        if (["expired", "switch", "role", "setting"].includes(reason)) {
+            f.header.onPress();
+            await f.wake();
+            assert.deepEqual(f.labels(), [], reason);
+        }
+    }
 });
