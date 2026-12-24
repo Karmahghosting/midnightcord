@@ -20,6 +20,7 @@ onSharingChange?: (listener: (account?: string) => void) => () => void) {
     if (!isSharing) return;
     let active = true;
     let sharingAccount: string | undefined;
+    const listeners = new Set<() => void>();
     let restore: (() => void) | undefined;
     const hide = host.ui?.supportsHiddenConversations === true ? host.ui.hide?.bind(host.ui) : undefined;
     const enabled = () => active && settings.noDmWhileStreamingEnabled === true;
@@ -34,6 +35,7 @@ onSharingChange?: (listener: (account?: string) => void) => () => void) {
             try { restore(); } catch { }
             restore = undefined;
         }
+        for (const listener of listeners) listener();
     }
     const settings = host.settings.define({
         noDmWhileStreamingEnabled: { type: "switch", title: "Masquer les alertes des MP pendant mon partage d’écran", default: defaults.enabled === true, onChange: refreshSidebar },
@@ -49,6 +51,7 @@ onSharingChange?: (listener: (account?: string) => void) => () => void) {
     });
     host.onUnload?.(() => {
         active = false;
+        listeners.clear();
         unsubscribe?.();
         refreshSidebar();
     });
@@ -58,6 +61,12 @@ onSharingChange?: (listener: (account?: string) => void) => () => void) {
     };
     return {
         native,
+        // Other plugins can follow the share even when MP filtering is off.
+        isStreaming: (account: string) => active && (isSharing(account) || (enabled() && settings.noDmWhileStreamingManual === true)),
+        onStreamerChange(listener: () => void) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+        },
         suppress(scope: MessageLogPlace, channelKind?: unknown) {
             return scope.guildId === null && suppress(scope.accountId, channelKind);
         },

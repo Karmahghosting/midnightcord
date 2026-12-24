@@ -563,6 +563,8 @@ export const portableSettingFields = [
     { plugin: "ToastNotifications", option: "timeout", key: "toastNotificationsTimeout", validateNumber: value => Number.isInteger(value) && value >= 1 && value <= 15 },
     { plugin: "ToastNotifications", option: "maxNotifications", key: "toastNotificationsMax", validateNumber: value => Number.isInteger(value) && value >= 1 && value <= 5 },
     { plugin: "ToastNotifications", option: "directMessages", key: "toastNotificationsDirect" },
+    { plugin: "ToastNotifications", option: "respectDoNotDisturb", key: "toastNotificationsDnd" },
+    { plugin: "ToastNotifications", option: "disableInStreamerMode", key: "toastNotificationsStreamer" },
     { plugin: "ToastNotifications", option: "groupMessages", key: "toastNotificationsGroups" },
     { plugin: "ToastNotifications", option: "friendServerNotifications", key: "toastNotificationsFriends" },
     { plugin: "ToastNotifications", option: "ignoreUsers", key: "toastNotificationsIgnoreUsers", validateText: isPortableReplyMentionIds },

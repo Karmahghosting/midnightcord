@@ -14,6 +14,8 @@ import { inspectSecretText } from "./secret-guard-detector.mts";
 import type { SuppressMentionAlert } from "./smart-ping-filters.mts";
 
 type Preferences = {
+    respectDoNotDisturb?: boolean;
+    disableInStreamerMode?: boolean;
     timeout?: number;
     maxNotifications?: number;
     directMessages?: boolean;
@@ -23,6 +25,8 @@ type Preferences = {
     notifyFor?: string;
 };
 type Settings = {
+    toastNotificationsDnd: boolean;
+    toastNotificationsStreamer: boolean;
     toastNotificationsEnabled: boolean;
     toastNotificationsTimeout: number;
     toastNotificationsMax: number;
@@ -46,13 +50,20 @@ type NumberSetting = Setting<number> & Bounds & { writable: true; };
 type Incoming = { id?: unknown; channel_id?: unknown; guild_id?: unknown; type?: unknown; author?: { id?: unknown; }; };
 type Cached = { type: unknown; author: unknown; body: unknown; channelName?: unknown; guildName?: unknown; };
 type Destination = { scope: MessageLogPlace; id: string; author: string; type: number; };
+type Session = { session_id?: string; status?: string; };
+type Presence = Session & { user?: { id?: string; }; sessions?: Session[]; };
+type StreamState = {
+    isStreaming(account: string): boolean;
+    onStreamerChange(handler: () => void): () => void;
+};
 type CacheRead = { preview?: boolean; location?: boolean; navigation?: boolean; };
 
 interface Host {
     settings: { define(schema: { [K in keyof Settings]: Settings[K] extends number ? NumberSetting : Setting<Settings[K]> } & {
         toastNotificationsExample: { type: "button"; title: string; onPress(): void; };
     }): Readonly<Settings>; };
-    gateway?: { messageCreate?: unknown; };
+    gateway?: { messageCreate?: unknown; ready?: unknown; presenceUpdate?: unknown; sessionsReplace?: unknown; };
+    hook?<T>(signal: unknown, handler: { after(payload: T, ok: boolean): void; }): void;
     on?(signal: unknown, handler: (message: Incoming) => void): void;
     stores?: MessageLogStores;
     sleep?(milliseconds: number): Promise<void>;
@@ -171,7 +182,7 @@ function defaultIds(value: string | undefined) {
 
 export function registerToastNotifications(
     host: Host, defaults: Preferences = {}, allowAlert?: AllowMessageAlert,
-    suppressMention?: SuppressMentionAlert, mayNavigate?: () => boolean
+    suppressMention?: SuppressMentionAlert, mayNavigate?: () => boolean, streamer?: StreamState
 ) {
     const { messageCreate } = host.gateway ?? {};
     const { ui, stores } = host;
@@ -189,6 +200,8 @@ export function registerToastNotifications(
     let active = true;
     let generation = 0;
     let selectedAccount: string | null | undefined;
+    let dndAccount: string | undefined;
+    let session: { account: string; id: string; } | undefined;
 
     function setting<T extends boolean | string | number>(type: Setting<T>["type"], title: string, value: T): Setting<T> {
         return { type, title, default: value, onChange: invalidate };
@@ -196,8 +209,10 @@ export function registerToastNotifications(
     const settings = host.settings.define({
         toastNotificationsEnabled: {
             ...setting("switch", title, false),
-            description: "Les bannières s’affichent indépendamment du mode Streamer et du statut Ne pas déranger. Les filtres PrivacyShield et Heures calmes s’appliquent."
+            description: "Les filtres PrivacyShield et Heures calmes s’appliquent aussi aux bannières."
         },
+        toastNotificationsStreamer: setting("switch", "Masquer les bannières pendant un partage ou en mode Streamer Midnightcord", defaults.disableInStreamerMode !== false),
+        toastNotificationsDnd: setting("switch", "Masquer les bannières quand mon statut est Ne pas déranger", defaults.respectDoNotDisturb === true),
         toastNotificationsTimeout: {
             ...setting("number", "Durée des bannières (1 à 15 secondes)", boundedInteger(defaults.timeout, timeoutBounds, 5)),
             writable: true, ...timeoutBounds
@@ -246,6 +261,27 @@ export function registerToastNotifications(
         if (place && (channel === undefined || place.channelId !== channel)) return place.currentUserId;
     }
 
+    function paused(account: string) {
+        return (settings.toastNotificationsDnd && dndAccount === account)
+            || (settings.toastNotificationsStreamer && streamer?.isStreaming(account) === true);
+    }
+
+    function observeStatus(account: string, status?: string) {
+        if (status === "dnd") {
+            dndAccount = account;
+            if (settings.toastNotificationsDnd) invalidate();
+        } else if (status === "online" || status === "idle" || status === "invisible" || status === "offline") {
+            dndAccount = undefined;
+        }
+    }
+
+    // SESSIONS_REPLACE has no user ID. Only trust a list containing this account's READY session.
+    function observeSessions(rows?: Session[]) {
+        if (!session || session.account !== foreground() || !Array.isArray(rows)) return;
+        const own = rows.find(row => row?.session_id === session?.id);
+        if (own) observeStatus(session.account, rows.find(row => row?.session_id === "all")?.status ?? own.status);
+    }
+
     async function openDestination(destination: Destination, currentNotice: () => boolean) {
         const { scope, id, author, type } = destination;
         const origin = foregroundPlace();
@@ -253,7 +289,7 @@ export function registerToastNotifications(
             const place = foregroundPlace();
             return currentNotice() && settings.toastNotificationsEnabled === true && origin?.currentUserId === scope.accountId
                 && place?.currentUserId === scope.accountId && place.channelId === origin.channelId && place.guildId === origin.guildId
-                && (mayNavigate?.() ?? true);
+                && !paused(scope.accountId) && (mayNavigate?.() ?? true);
         };
         try {
             if (!openUrl || !allowed()) return;
@@ -313,7 +349,7 @@ export function registerToastNotifications(
         const owner = foreground(channel);
         const ignored = parseReplyMentionIds(settings.toastNotificationsIgnoreUsers);
         const channels = parseReplyMentionIds(settings.toastNotificationsChannels);
-        if (!owner || owner === authorId || !ignored || ignored.has(authorId) || !channels) return;
+        if (!owner || owner === authorId || !ignored || ignored.has(authorId) || !channels || paused(owner)) return;
         const guildMatch = guild != null && channels.has(channel);
         const friends = guild != null && settings.toastNotificationsFriends === true;
         if (guild == null ? !settings.toastNotificationsDirect && !settings.toastNotificationsGroups : !guildMatch && !friends) return;
@@ -324,7 +360,7 @@ export function registerToastNotifications(
         const version = generation;
         pending.set(key, ticket);
         const current = () => version === generation && pending.get(key) === ticket
-            && settings.toastNotificationsEnabled === true && foreground(channel) === owner;
+            && settings.toastNotificationsEnabled === true && foreground(channel) === owner && !paused(owner);
         const include = settings.toastNotificationsPreview === true;
         const includeLocation = include && guild != null && settings.toastNotificationsContextTitle === true;
         const options = { preview: include, location: includeLocation };
@@ -359,8 +395,37 @@ export function registerToastNotifications(
         finally { if (pending.get(key) === ticket) pending.delete(key); }
     }
 
-    host.onAccountSwitch(id => { selectedAccount = isSnowflake(id) ? id : null; invalidate(); recent.clear(); });
-    host.onUnload(() => { active = false; invalidate(); recent.clear(); });
+    const { presenceUpdate, ready, sessionsReplace } = host.gateway ?? {};
+    if (presenceUpdate != null) host.hook?.<Presence>(presenceUpdate, {
+        after(event, ok) {
+            const id = event?.user?.id;
+            if (ok === true && isSnowflake(id) && id === foreground()) observeStatus(id, event.status);
+        }
+    });
+    if (ready != null) host.hook?.<Presence>(ready, {
+        after(event, ok) {
+            const id = event?.user?.id;
+            if (!ok || !isSnowflake(id) || id !== foreground()) return;
+            session = undefined;
+            if (typeof event.session_id !== "string" || !event.session_id || event.session_id === "all") return;
+            session = { account: id, id: event.session_id };
+            observeSessions(event.sessions);
+        }
+    });
+    if (sessionsReplace != null) host.hook?.<Session[]>(sessionsReplace, {
+        after(rows, ok) { if (ok === true) observeSessions(rows); }
+    });
+    const unsubscribe = streamer?.onStreamerChange(() => {
+        const account = foreground();
+        if (account && paused(account)) invalidate();
+    });
+    host.onAccountSwitch(id => {
+        selectedAccount = isSnowflake(id) ? id : null;
+        dndAccount = session = undefined;
+        invalidate();
+        recent.clear();
+    });
+    host.onUnload(() => { active = false; unsubscribe?.(); invalidate(); recent.clear(); });
     try { host.on(messageCreate, message => { void receive(message); }); } catch { return; }
     return { title: "ToastNotifications", description: "Affiche des bannières réglables pour les DM et les salons sélectionnés." };
 }

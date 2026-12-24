@@ -243,7 +243,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerKeepCurrentChannel(host, preferences.KeepCurrentChannel), "keepCurrentChannelEnabled"],
         [registerKeywordNotify(messageNotificationsHost, preferences.KeywordNotify, quietHours?.allowAlert, suppressAlert), "keywordNotifyEnabled"],
         [registerToastNotifications(messageNotificationsHost, preferences.ToastNotifications,
-            quietHours?.allowAlert, suppressAlert, privacyShield?.mayShowMessagePreviews), "toastNotificationsEnabled"],
+            quietHours?.allowAlert, suppressAlert, privacyShield?.mayShowMessagePreviews, streamDms), "toastNotificationsEnabled"],
         [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],
         [registerLastSeen(host, preferences.LastSeen), "lastSeenEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],

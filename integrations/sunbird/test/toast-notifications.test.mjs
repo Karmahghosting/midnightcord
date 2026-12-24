@@ -32,10 +32,13 @@ function fixture(t, defaults = {}, allowAlert, navigation) {
     const opened = [];
     const deadlines = [];
     const signal = {};
+    const hooks = new Map();
+    let sharing = false, change;
     let readGate, resultGate, onChange, onUnload, receive, schema;
     const flush = () => new Promise(resolve => setImmediate(resolve));
     const module = registerToastNotifications({
-        gateway: { messageCreate: signal },
+        gateway: { messageCreate: signal, presenceUpdate: "presence", ready: "ready", sessionsReplace: "sessions" },
+        hook(key, handler) { hooks.set(key, handler); },
         on(event, handler) { assert.equal(event, signal); receive = handler; },
         settings: {
             define(fields) {
@@ -71,10 +74,15 @@ function fixture(t, defaults = {}, allowAlert, navigation) {
         },
         onAccountSwitch(listener) { onChange = listener; },
         onUnload(listener) { onUnload = listener; }
-    }, defaults, allowAlert, undefined, navigation?.allowed);
+    }, defaults, allowAlert, undefined, navigation?.allowed, {
+        isStreaming: () => sharing,
+        onStreamerChange(handler) { change = handler; return () => { change = undefined; }; }
+    });
     const set = (key, value) => { settings[key] = value; schema[key].onChange(); };
     return {
         module, settings, notices, queries, where, flush, set, receive, schema, opened, deadlines,
+        streaming(value) { sharing = value; change?.(); },
+        emit(event, data, ok = true) { hooks.get(event).after(data, ok); },
         switchTo(id) { onChange(id); where.currentUserId = id; },
         unload() { onUnload(); },
         hold(promise) { readGate = promise; },
@@ -130,6 +138,64 @@ test("registers native settings, restores supported Classic options, and require
     assert.deepEqual(f.notices.slice(1), [{ title: "Nouveau message privé", body: "Discord", durationMs: 7000, closed: false }]);
     assert.ok(f.queries.every(({ rows }) => rows.every(row => row.body === null && row.author === null)));
     assert.equal(f.settings.toastNotificationsChannels, room);
+});
+
+test("Streamer mode closes previews and cancels in-flight banners even for a short share", async t => {
+    const f = fixture(t);
+    f.channel(dm, 1);
+    f.set("toastNotificationsEnabled", true);
+    assert.equal(f.settings.toastNotificationsStreamer, true);
+    await f.push(f.message(1, dm));
+    const hold = Promise.withResolvers();
+    f.holdResult(hold.promise);
+    f.receive(f.message(2, dm));
+    await f.flush();
+    f.streaming(true);
+    assert.equal(f.notices[0].closed, true);
+    const before = f.queries.length;
+    await f.push(f.message(3, dm));
+    assert.equal(f.queries.length, before);
+    f.streaming(false);
+    hold.resolve();
+    await f.flush();
+    assert.equal(f.notices.length, 1);
+    f.streaming(true);
+    f.set("toastNotificationsStreamer", false);
+    await f.push(f.message(4, dm));
+    assert.equal(f.notices.length, 2);
+});
+
+test("DND is opt-in and follows only successful events for the active account and its own session", async t => {
+    const { ToastNotifications } = preferencesModule.readSunbirdPreferencesFromObject({
+        plugins: { ToastNotifications: { respectDoNotDisturb: true, disableInStreamerMode: false } }
+    }, { preserveMissing: true });
+    const f = fixture(t, ToastNotifications);
+    assert.equal(f.settings.toastNotificationsDnd, true);
+    assert.equal(f.settings.toastNotificationsStreamer, false);
+    f.set("toastNotificationsEnabled", true);
+    f.channel(dm, 1);
+    const status = (id, status) => ({ user: { id }, status });
+    f.emit("presence", status(peer, "dnd"));
+    f.emit("presence", status(me, "dnd"), false);
+    await f.push(f.message(1, dm));
+    f.emit("ready", { user: { id: me }, session_id: "local", sessions: [{ session_id: "local", status: "dnd" }] });
+    assert.equal(f.notices[0].closed, true);
+    f.emit("sessions", [{ session_id: "all", status: "online" }, { session_id: "foreign" }]);
+    await f.push(f.message(2, dm));
+    assert.equal(f.notices.length, 1);
+    f.emit("sessions", [{ session_id: "local" }, { session_id: "all", status: "online" }]);
+    await f.push(f.message(3, dm));
+    assert.equal(f.notices.length, 2);
+    f.emit("presence", status(me, "dnd"));
+    await f.push(f.message(4, dm));
+    assert.equal(f.notices.length, 2);
+    f.switchTo(other);
+    f.switchTo(me);
+    f.emit("sessions", [{ session_id: "local", status: "dnd" }]);
+    await f.push(f.message(5, dm));
+    assert.equal(f.notices.length, 3);
+    f.unload();
+    f.streaming(true);
 });
 
 test("adds only exact in-cache location names to existing banners when both local choices are enabled", async t => {
