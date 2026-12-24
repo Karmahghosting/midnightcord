@@ -38,6 +38,7 @@ function fixture(t, options = {}) {
     let schema, onSwitch, dispose, beforeQuery, onSleep, account = A;
     let clock = Date.UTC(2026, 11, 12, 12);
     const host = {
+        storage: options.storage,
         gateway: Object.fromEntries(available.map(name => [name, name])),
         hook(signal, handler) { hooks.set(signal, handler); },
         ui: {
@@ -80,6 +81,7 @@ function fixture(t, options = {}) {
         onUnload(fn) { dispose = fn; }
     };
     const module = registerRelationshipNotifier(host, options, () => clock);
+    if (options.offline) controls.relationshipNotifierOffline = true;
     return {
         module, schema, notifications, queries, hooks, put, erase, owner, historyPages, historyTimers, toasts,
         switch(id, signal = true) { account = id; if (signal) onSwitch?.(account); },
@@ -92,6 +94,64 @@ function fixture(t, options = {}) {
         advance(ms) { clock += ms; }
     };
 }
+
+test("offline comparison needs matching READY and cache and stores no display names", async t => {
+    const storage = new Map();
+    const f = fixture(t, { enabled: true, storage });
+    await tick();
+    assert.equal(storage.size, 0);
+    f.set("relationshipNotifierOffline", true);
+    await tick();
+    assert.equal(storage.size, 1);
+    assert.doesNotMatch([...storage.values()][0], /Mina|Lucas|Saisons/);
+    f.unload();
+    const next = fixture(t, { enabled: true, storage, offline: true });
+    await tick();
+    const ready = relationships => next.fire("ready", { user: { id: A }, relationships });
+    ready([]);
+    await tick();
+    assert.equal(next.notifications.length, 0);
+    next.erase("relationships", friend);
+    next.put("relationships", request, { type: 1 });
+    ready(undefined);
+    await tick();
+    ready([{ id: request, type: 1 }]);
+    await tick();
+    assert.equal(next.notifications.length, 1);
+    assert.match(next.notifications[0].body, /liste : 1.*disparues : 0/);
+    ready([{ id: request, type: 1 }]);
+    await tick();
+    assert.equal(next.notifications.length, 1);
+    next.set("relationshipNotifierOffline", false);
+    await tick();
+    assert.equal(storage.size, 0);
+});
+
+test("live removals do not repeat on reconnect and expired or cross-account snapshots are ignored", async t => {
+    const storage = new Map();
+    const f = fixture(t, { enabled: true, storage, offline: true });
+    await tick();
+    f.erase("relationships", friend);
+    f.fire("relationshipRemove", { id: friend, type: 1 });
+    await tick();
+    f.fire("ready", { user: { id: A }, relationships: [{ id: request, type: 3 }] });
+    await tick();
+    assert.equal(f.notifications.length, 1);
+    f.advance(8 * 86400_000);
+    f.erase("relationships", request);
+    f.fire("ready", { user: { id: A }, relationships: [] });
+    await tick();
+    assert.equal(f.notifications.length, 1);
+    f.put("relationships", friend, { type: 1 });
+    f.fire("relationshipAdd", { id: friend, type: 1 });
+    await tick();
+    f.owner(B);
+    f.switch(B);
+    f.erase("relationships", friend);
+    f.fire("ready", { user: { id: B }, relationships: [] });
+    await tick();
+    assert.equal(f.notifications.length, 1);
+});
 
 test("RelationshipNotifier is off by default and exposes supported categories in native settings", async t => {
     const f = fixture(t, { gateway: ["relationshipRemove"] });

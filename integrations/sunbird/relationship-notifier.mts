@@ -7,14 +7,15 @@
 import { logCacheDocument, logCacheKey, messageLogCacheRetryMs, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
+import type { MessageLogArchiveStorage } from "./message-logger-archive.mts";
 
 type Kind = "relationship" | "guild" | "group";
 type Entry = { type: number; name: string };
 type CountRow = { owner?: unknown; count?: unknown };
 type Row = { owner?: unknown; id?: unknown; type?: unknown; name?: unknown };
-type GatewayEvent = { id?: unknown; type?: unknown; unavailable?: unknown; guild_id?: unknown; user?: { id?: unknown; }; };
+type GatewayEvent = { id?: unknown; type?: unknown; unavailable?: unknown; guild_id?: unknown; user?: { id?: unknown; }; relationships?: unknown; };
 type Defaults = { enabled?: boolean; notices?: boolean; friends?: boolean; friendRequestCancels?: boolean; servers?: boolean; groups?: boolean };
-type Setting = `relationshipNotifier${"Enabled" | "Notices" | "Friends" | "FriendRequestCancels" | "Servers" | "Groups" | "HistoryEnabled"}`;
+type Setting = `relationshipNotifier${"Enabled" | "Notices" | "Friends" | "FriendRequestCancels" | "Servers" | "Groups" | "HistoryEnabled" | "Offline"}`;
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Action = { label: string; onPress(): void; };
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Action[]; };
@@ -26,6 +27,7 @@ interface Host {
         relationshipNotifierOpenHistory?: { type: "button"; title: string; onPress(): void; };
     }): Partial<Record<Setting, boolean>>; };
     stores?: MessageLogStores;
+    storage?: Pick<MessageLogArchiveStorage, "get" | "set" | "delete">;
     sleep?(milliseconds: number): Promise<void>;
     gateway?: Partial<Record<"ready" | "relationshipAdd" | "relationshipUpdate" | "relationshipRemove" | "guildCreate" | "guildDelete" | "channelCreate" | "channelDelete", unknown>>;
     hook?(signal: unknown, callbacks: { after(payload: GatewayEvent, ok: boolean): void; }): void;
@@ -43,6 +45,8 @@ interface Host {
 const title = "Alertes de relations et de départs";
 const historyTitle = "Historique des relations";
 const capacity = 1_500;
+const offlineKey = "relationship-notifier.last-session.v1";
+const offlineLifetime = 7 * 86400_000;
 const maxNotices = 5;
 const maxHistoryEntries = 32;
 const historyPageSize = 8;
@@ -132,6 +136,19 @@ function removalText(kind: Kind, entry: Entry) {
     return entry.name ? `${entry.name} ne figure plus dans ta liste d’amis.` : "Une personne a été retirée de ta liste d’amis.";
 }
 
+// A sparse gateway event or a cache still catching up cannot establish an absence.
+function readyRelations(account: string, rows: unknown) {
+    if (!Array.isArray(rows) || rows.length > capacity * 4) return;
+    const result = new Map<string, number>();
+    for (const row of rows) {
+        const id = row?.id ?? row?.user?.id;
+        if (!isSnowflake(id) || id === account || result.has(id) || !Number.isInteger(row.type)
+            || (row.user?.id != null && row.user.id !== id)) return;
+        if (row.type === 1 || row.type === 3) result.set(id, row.type);
+    }
+    return result;
+}
+
 export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}, now = Date.now) {
     const { gateway, stores, ui, hook } = host;
     if (!gateway || typeof hook !== "function" || typeof stores?.sql !== "function" || typeof ui.currentPlace !== "function"
@@ -159,8 +176,14 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
     let generation = 0;
     let history: History | undefined;
     let historyConsent = {};
+    const storage = supports("relationship") && gateway.ready != null && typeof host.storage?.get === "function"
+        && typeof host.storage.set === "function" && typeof host.storage.delete === "function" ? host.storage : undefined;
+    let savingAccount: string | undefined;
     const settings = host.settings.define({
         relationshipNotifierEnabled: { type: "switch", title, default: defaults.enabled === true, onChange: reset },
+        ...(storage && { relationshipNotifierOffline: {
+            type: "switch", title: "Comparer les amis et invitations à la reconnexion (identifiants locaux, 7 jours)", default: false, onChange: reset
+        } }),
         relationshipNotifierNotices: {
             type: "switch", title: "Laisser les alertes de départ affichées", default: defaults.notices === true, onChange: reset
         },
@@ -298,24 +321,65 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
         for (const key of shown.keys()) dismiss(key);
     }
 
-    async function baseline(kind: Kind, account: string, version: number) {
+    function saveRelations(account: string, entries: Map<string, Entry>) {
+        if (savingAccount !== account || !storage || foreground() !== account || !settings.relationshipNotifierOffline) return;
+        const ids = Array.from(entries, ([id, entry]) => ({ id, type: entry.type })).filter(row => categoryEnabled("relationship", row.type));
+        storage.set(offlineKey, JSON.stringify({ account, at: now(), ids }));
+    }
+
+    function compareRelations(account: string, entries: Map<string, Entry>, ready?: Map<string, number>) {
+        if (!storage || !settings.relationshipNotifierOffline) return;
+        const raw = storage.get(offlineKey);
+        let previous: Map<string, number> | undefined;
+        if (typeof raw === "string" && raw.length <= 100_000) {
+            try {
+                const data = JSON.parse(raw);
+                if (data.account === account && Number.isSafeInteger(data.at) && data.at <= now() && now() - data.at < offlineLifetime)
+                    previous = readyRelations(account, data.ids);
+            } catch { }
+        }
+        if (previous && !ready && savingAccount !== account) return;
+        if (ready && (ready.size !== entries.size || Array.from(ready).some(([id, type]) => entries.get(id)?.type !== type))) return;
+        savingAccount = account;
+        saveRelations(account, entries);
+        if (!previous || !ready) return;
+        let friends = 0, requests = 0;
+        for (const [id, type] of previous) {
+            if (ready.has(id) || !categoryEnabled("relationship", type)) continue;
+            if (type === 1) friends++;
+            else requests++;
+        }
+        if (friends || requests) shown.set("offline", notify({
+            title, body: `Depuis la dernière connexion, amis absents de la liste : ${friends}. Invitations reçues disparues : ${requests}.`
+        }));
+    }
+
+    async function baseline(kind: Kind, account: string, version: number, ready?: Map<string, number>) {
         if (!categoryEnabled(kind)) return;
         const rows = await cache.sql<Row>(membersQuery(kind, false), account);
         if (version !== generation || foreground() !== account || tracked.has(kind)) return;
         const entries = decode(kind, account, rows);
         if (entries) tracked.set(kind, entries);
+        if (kind === "relationship" && entries && entries.size === rows.length - 1) compareRelations(account, entries, ready);
     }
 
-    function reset() {
+    function reset() { reload(); }
+
+    function reload(ready?: Map<string, number>) {
         invalidate();
         if (history && historyAccount() !== history.account) revokeHistory();
         const version = generation;
         // The desktop suite registers settings first, then attaches the persisted values.
         void Promise.resolve().then(() => {
             const account = foreground();
-            if (version !== generation || !account) return;
+            if (version !== generation) return;
+            if (!settings.relationshipNotifierEnabled || !settings.relationshipNotifierOffline || !categoryEnabled("relationship")) {
+                savingAccount = undefined;
+                try { storage?.delete(offlineKey); } catch { }
+            }
+            if (!account) return;
             trackedAccount = account;
-            for (const { kind } of supported) void baseline(kind, account, version).catch(() => undefined);
+            for (const { kind } of supported) void baseline(kind, account, version, ready).catch(() => undefined);
         });
     }
 
@@ -354,6 +418,7 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
                 const entry = decoded.get(id);
                 if (entry && (entries.has(id) || entries.size < capacity)) entries.set(id, entry);
                 else if (kind === "relationship" && event.type != null && event.type !== 1 && event.type !== 3) entries.delete(id);
+                if (kind === "relationship") saveRelations(account, entries);
                 return;
             }
 
@@ -369,6 +434,9 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
             if (!previous || !current() || !categoryEnabled(kind, previous.type)
                 || rows.length !== 1 || rows[0]?.owner !== account || rows[0].count !== 0) return;
             entries.delete(id);
+            if (kind === "relationship") {
+                try { saveRelations(account, entries); } catch { }
+            }
             if (historyApproval && historyApproval === historyConsent && (!previousHistory || currentHistory(previousHistory))) {
                 try { rememberRemoval(account, previous); } catch { }
             }
@@ -396,11 +464,12 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
         const account = payload?.user?.id;
         if (!ok || !isSnowflake(account)) return;
         const version = generation;
-        const refresh = () => { if (version === generation && foreground() === account) reset(); };
+        const ready = settings.relationshipNotifierOffline ? readyRelations(account, payload.relationships) : undefined;
+        const refresh = () => { if (version === generation && foreground() === account) reload(ready); };
         if (host.sleep) void host.sleep(messageLogCacheRetryMs).then(refresh).catch(() => undefined);
         else refresh();
     } });
-    host.onAccountSwitch(account => { expectedAccount = account; revokeHistory(); reset(); });
+    host.onAccountSwitch(account => { expectedAccount = account; savingAccount = undefined; revokeHistory(); reset(); });
     const dispose = () => { active = false; revokeHistory(); invalidate(); };
     host.onUnload(dispose);
     reset();
