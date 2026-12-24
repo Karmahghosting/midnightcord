@@ -4,7 +4,10 @@
  */
 
 import { sunbirdAccountLocation } from "./command-account.mts";
+import { createMemberVoiceCount, type MemberVoiceCountHost } from "./member-count-voice.mts";
+import { logCacheDocument, logScopeArgs, verifiedVoiceOrStageLogChannel } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
+import { safeProfileName } from "./save-profile-fields.mts";
 
 type Button = { label: string; icon?: string; danger?: boolean; onPress(): void; };
 type VoiceAction = "toggleMute" | "toggleDeafen" | "leave";
@@ -34,21 +37,25 @@ type Settings = {
     dynamicIslandeSpotifyPanel: boolean;
     dynamicIslandeVoice: boolean;
     dynamicIslandeCallControls: boolean;
+    dynamicIslandeCallParticipants: boolean;
     dynamicIslandeShare: boolean;
     dynamicIslandeNotifications: boolean;
 };
 type Preferences = {
     enabled?: boolean; keepIslandVisible?: boolean; showSpotifyIsland?: boolean; showSpotifyPanel?: boolean;
-    showVoiceIsland?: boolean; showCallControls?: boolean; showScreenShareIsland?: boolean; morphNotifications?: boolean;
+    showVoiceIsland?: boolean; showCallControls?: boolean; showCallParticipants?: boolean;
+    showScreenShareIsland?: boolean; morphNotifications?: boolean;
 };
 interface Host {
     platform?: string;
-    gateway?: { ready?: unknown; };
+    gateway?: MemberVoiceCountHost["gateway"];
+    hook?: MemberVoiceCountHost["hook"];
+    stores?: MemberVoiceCountHost["stores"];
     on?(signal: unknown, handler: () => void): void;
     settings: { define(schema: Record<keyof Settings, Switch> & { dynamicIslandeReopen?: SettingsButton; }): Readonly<Settings>; };
     discord?: { foregroundUser?(): string | null; voice?(action: VoiceAction): Promise<void>; };
-    ui: {
-        currentPlace?(): { currentUserId?: string | null; };
+    ui: Omit<MemberVoiceCountHost["ui"], "currentPlace"> & {
+        currentPlace?(): { currentUserId?: string | null; guildId?: string | null; };
         toast?(message: string): void;
         addUserPanel?(panel: Panel): (() => void) & { update(panel: Panel): void; };
         showFloatingPanel?(options: FloatingPanel & Partial<Corner> & {
@@ -72,6 +79,26 @@ const persistent = 60_000;
 const shareTick = 1_000;
 const cueTime = 6_000;
 const spotifyIdle = 30_000;
+const maxLabels = 5;
+const rosterQuery = verifiedVoiceOrStageLogChannel + `
+, roster AS (
+    SELECT value AS id, ${logCacheDocument} AS doc FROM JSON_EACH(?5)
+    JOIN members ON members.k = SUBSTR('00000000000000000000' || ?4, -20)
+        || ':' || SUBSTR('00000000000000000000' || value, -20)
+    WHERE JSON_EACH.type = 'text' AND EXISTS (SELECT 1 FROM scope)
+)
+SELECT id, JSON_EXTRACT(doc, '$.nick') AS nick, JSON_EXTRACT(doc, '$.user.global_name') AS globalName,
+    JSON_EXTRACT(doc, '$.user.username') AS username FROM roster
+WHERE COALESCE(JSON_EXTRACT(doc, '$.user_id'), JSON_EXTRACT(doc, '$.user.id')) = id
+    AND COALESCE(JSON_EXTRACT(doc, '$.user.id'), id) = id
+    AND COALESCE(JSON_EXTRACT(doc, '$.guild_id'), ?4) = ?4
+    AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
+    AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
+    AND COALESCE(JSON_TYPE(doc, '$.redacted'), 'null') IN ('null', 'false')
+    AND COALESCE(JSON_TYPE(doc, '$.unavailable'), 'null') IN ('null', 'false')
+LIMIT 6`;
+type Member = { id?: unknown; nick?: unknown; globalName?: unknown; username?: unknown; };
+type Listing = { call: Voice; guild: string; members: string[]; expiresAt: number; text?: string; };
 const startupDelays = [250, 500, 1_000, 2_000, 4_000];
 const buttonPaths = new Map([
     ["Développer", "m6 9 6 6 6-6"], ["Réduire", "m6 15 6-6 6 6"], ["Fermer l’alerte", "m6 6 12 12M6 18 18 6"],
@@ -121,7 +148,12 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
     let idleStartup: object | undefined;
     let presented: object | undefined;
     let expanded = false;
+    let listing: Listing | undefined;
     let redrawPlayback: (() => void) | undefined;
+    const roster = createMemberVoiceCount({
+        ...host, onAccountSwitch(handler) { host.onAccountSwitch?.(account => handler(account ?? "")); }
+    }, () => active && settings.dynamicIslandeEnabled
+        && settings.dynamicIslandeVoice && settings.dynamicIslandeCallParticipants, false);
     const settings = host.settings.define({
         dynamicIslandeEnabled: { type: "switch", default: defaults.enabled === true, title, onChange: change },
         dynamicIslandeKeepVisible: { type: "switch", default: defaults.keepIslandVisible === true, title: "Garder Dynamic Island affichée au repos", onChange: change },
@@ -131,6 +163,10 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         dynamicIslandeCallControls: {
             type: "switch", default: defaults.showCallControls !== false,
             title: "Afficher les commandes du micro, du son et de déconnexion dans Dynamic Island", onChange: change
+        },
+        dynamicIslandeCallParticipants: {
+            type: "switch", default: defaults.showCallParticipants !== false,
+            title: "Afficher les participants du salon vocal visible dans le panneau développé, hors partage", onChange: change
         },
         dynamicIslandeShare: { type: "switch", default: defaults.showScreenShareIsland !== false, title: "Afficher mon partage d’écran dans Dynamic Island", onChange: change },
         dynamicIslandeNotifications: {
@@ -151,6 +187,7 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
     }
 
     function remove() {
+        listing = undefined;
         const handle = view;
         view = undefined;
         presented = undefined;
@@ -229,6 +266,8 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
     }
 
     function change() {
+        roster?.refresh();
+        listing = undefined;
         if (!foreground()) reset();
         if (!settings.dynamicIslandeNotifications) cue = undefined;
         redrawPlayback?.();
@@ -307,6 +346,57 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         return controls;
     }
 
+    function participants(call: Voice) {
+        if (!roster || !expanded || !settings.dynamicIslandeCallParticipants || call.startedAt !== undefined) return;
+        try {
+            const place = ui.currentPlace?.();
+            const guild = place?.guildId;
+            if (!isSnowflake(guild) || place?.currentUserId !== call.account
+                || host.discord?.foregroundUser?.() !== call.account) return;
+            const members = roster.joinedRoomMembers({ accountId: call.account, guildId: guild }, call.channel, 512);
+            if (members) return { guild, members };
+        } catch { }
+    }
+
+    function sameRoster(expected: Listing, current: ReturnType<typeof participants>) {
+        return current?.guild === expected.guild && current.members.length === expected.members.length
+            && current.members.every((id, i) => id === expected.members[i]);
+    }
+
+    async function readNames(expected: Listing) {
+        const { call, guild, members } = expected;
+        const args = logScopeArgs({ accountId: call.account, guildId: guild, channelId: call.channel });
+        if (!args || !host.stores) return;
+        try {
+            const ids = members.slice(0, maxLabels);
+            const rows = await host.stores.sql<Member>(rosterQuery, ...args, JSON.stringify(ids));
+            if (listing !== expected || voice !== call || foreground() !== call.account || expected.expiresAt <= now()
+                || !sameRoster(expected, participants(call)) || rows.length > ids.length) return;
+            const names = new Map<string, string>();
+            for (const row of rows) {
+                if (!isSnowflake(row.id) || !ids.includes(row.id) || names.has(row.id)) return;
+                const name = safeProfileName(row.nick) || safeProfileName(row.globalName) || safeProfileName(row.username);
+                if (name) names.set(row.id, Array.from(name).slice(0, 24).join(""));
+            }
+            if (!names.size) return;
+            const labels = ids.map(id => names.get(id)).filter(Boolean);
+            if (members.length > names.size) labels.push("+" + (members.length - names.size));
+            expected.text = labels.join(" · ");
+            render();
+        } catch { }
+    }
+
+    function rosterLine(call: Voice, at: number) {
+        const current = participants(call);
+        if (!current) { listing = undefined; return; }
+        if (!listing || listing.call !== call || listing.expiresAt <= at || !sameRoster(listing, current)) {
+            listing = { ...current, call, expiresAt: at + 15_000 };
+            if (listing.members.length) void readNames(listing);
+        }
+        const count = listing.members.length + 1;
+        return [count === 1 ? "1 participant" : count + " participants", listing.text].filter(Boolean).join(" · ");
+    }
+
     function render() {
         const account = foreground();
         if (!account) { reset(); return false; }
@@ -344,8 +434,12 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
             subtitle: stamp.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" })
         };
         const summary = cue ? { title: cue.label, subtitle: title } : activity?.panel ?? idle;
-        const subtitle = !cue && expanded && activities.length > 1
-            ? [summary.subtitle, activities.map(item => item.label).join(" · ")].filter(Boolean).join("\n") : summary.subtitle;
+        const showRoster = expanded && !cue && activity?.id === "voice" && voice && roster
+            && settings.dynamicIslandeCallParticipants && voice.startedAt === undefined;
+        const people = showRoster && voice ? rosterLine(voice, at) : undefined;
+        if (!showRoster) listing = undefined;
+        const subtitle = [summary.subtitle, people, !cue && expanded && activities.length > 1
+            ? activities.map(item => item.label).join(" · ") : undefined].filter(Boolean).join("\n") || undefined;
         const token = presented = {};
         const button = (label: string, press: () => void, icon = buttonIcon(label)): Button => ({ label, icon, onPress() {
             if (presented === token && foreground() === account) press();
@@ -379,6 +473,7 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
             return false;
         }
         if (cue) nextUpdate(cue.until);
+        if (showRoster) nextUpdate(at + 1_000);
         if (activity?.id === "share") nextUpdate(at + shareTick);
         if (!activity) nextUpdate(at + persistent - at % persistent);
         if (pausedAt !== undefined && at - pausedAt < spotifyIdle) nextUpdate(pausedAt + spotifyIdle);
@@ -427,6 +522,7 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         return visible && settings.dynamicIslandeSpotify && !settings.dynamicIslandeSpotifyPanel;
     }
 
+    roster?.refresh();
     host.onAccountSwitch(account => { idleStartup = undefined; switched = account; reset(); renderWhenReady(); });
     host.onUnload(() => { active = false; idleStartup = undefined; reset(); redrawPlayback = undefined; });
     if (host.gateway?.ready != null) host.on?.(host.gateway.ready, () => {

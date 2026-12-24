@@ -358,6 +358,7 @@ export const portableSettingFields = [
     { plugin: "DynamicIslande", option: "showSpotifyPanel", key: "dynamicIslandeSpotifyPanel" },
     { plugin: "DynamicIslande", option: "showVoiceIsland", key: "dynamicIslandeVoice" },
     { plugin: "DynamicIslande", option: "showCallControls", key: "dynamicIslandeCallControls" },
+    { plugin: "DynamicIslande", option: "showCallParticipants", key: "dynamicIslandeCallParticipants" },
     { plugin: "DynamicIslande", option: "showScreenShareIsland", key: "dynamicIslandeShare" },
     { plugin: "DynamicIslande", option: "morphNotifications", key: "dynamicIslandeNotifications" },
     { plugin: "UrlHighlighter", option: "boldUrls", key: "urlHighlighterBold" },

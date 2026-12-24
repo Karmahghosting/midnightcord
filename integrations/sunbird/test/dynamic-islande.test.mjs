@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 
@@ -68,6 +69,78 @@ function fixture(defaults, configure = () => {}) {
 function ownVoice(properties = {}) {
     return { user_id: owner, channel_id: channel, session_id: "one-room", ...properties };
 }
+
+async function voiceRoster(t, options = {}) {
+    const guild = "423456789012345678";
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE members(k TEXT PRIMARY KEY, v BLOB)");
+    db.prepare("INSERT INTO meta VALUES ('me', ?)").run(JSON.stringify({ id: owner }));
+    const key = id => guild.padStart(20, "0") + ":" + id.padStart(20, "0");
+    db.prepare("INSERT INTO channels VALUES (?, ?)").run(key(channel), JSON.stringify({ id: channel, guild_id: guild, type: 2 }));
+    db.prepare("INSERT INTO members VALUES (?, ?)").run(key(other), JSON.stringify({
+        user: { id: other, username: "Basile" }, guild_id: guild, nick: "Basile du salon"
+    }));
+    let render;
+    const f = fixture({ enabled: true }, host => {
+        host.discord = { foregroundUser: () => owner };
+        host.ui.currentPlace = () => ({ currentUserId: owner, guildId: guild });
+        host.ui.supportsVisibleChannelDecorationContext = true;
+        host.ui.addChannelDecoration = action => {
+            render = action.render;
+            return Object.assign(() => {}, { update() {} });
+        };
+        host.gateway.guildCreate = "guild";
+        host.stores = { async sql(query, ...values) {
+            const rows = db.prepare(query).all(Object.fromEntries(values.map((value, i) => ["?" + (i + 1), value])));
+            if (query.includes("JOIN members")) await options.pending;
+            return rows;
+        } };
+    });
+    render({ currentUserId: owner, channelId: channel, visible: true });
+    await setImmediate();
+    const peer = { user_id: other, guild_id: guild, channel_id: channel };
+    f.emit("guild", { id: guild, voice_states: [ownVoice({ guild_id: guild }), peer] });
+    const call = { account: owner, session: "one-room", channel };
+    f.island.observeVoice(call);
+    return { ...f, peer, call, db };
+}
+
+test("expanded voice participants come from the verified room and follow leaves and sharing", async t => {
+    const f = await voiceRoster(t);
+    assert.doesNotMatch(f.currentPanel().subtitle, /Basile/);
+    f.button("Développer").onPress();
+    await setImmediate();
+    assert.match(f.currentPanel().subtitle, /2 participants · Basile du salon/);
+    f.island.observeVoice({ ...f.call, sharing: true });
+    assert.doesNotMatch(f.currentPanel().subtitle, /Basile/);
+    f.island.observeVoice({ ...f.call, sharing: false });
+    await setImmediate();
+    assert.match(f.currentPanel().subtitle, /Basile/);
+    f.emit("voice", { ...f.peer, channel_id: null });
+    await f.advance(1000);
+    assert.match(f.currentPanel().subtitle, /1 participant/);
+    assert.doesNotMatch(f.currentPanel().subtitle, /Basile/);
+    f.set("dynamicIslandeCallParticipants", false);
+    assert.doesNotMatch(f.currentPanel().subtitle, /participant/);
+});
+
+test("participant names never come from the wrong account or a stale call", async t => {
+    const first = await voiceRoster(t);
+    first.db.prepare("UPDATE meta SET v = ?").run(JSON.stringify({ id: other }));
+    first.button("Développer").onPress();
+    await setImmediate();
+    assert.doesNotMatch(first.currentPanel().subtitle, /Basile/);
+    let release;
+    const f = await voiceRoster(t, { pending: new Promise(resolve => { release = resolve; }) });
+    f.button("Développer").onPress();
+    f.emit("voice", { ...f.peer, channel_id: null });
+    release();
+    await setImmediate();
+    assert.doesNotMatch(f.currentPanel().subtitle, /Basile/);
+    f.switchTo(other);
+    assert.equal(f.currentPanel(), undefined);
+});
 
 function attachFloatingPanels(host, supported = true) {
     const floating = [];
@@ -449,7 +522,7 @@ test("registers the supported Classic settings for import and Cloud without mapp
     const fields = portableSettingFields.filter(field => field.plugin === "DynamicIslande");
     const f = fixture();
     assert.deepEqual(fields.map(field => field.option), ["enabled", "keepIslandVisible", "showSpotifyIsland", "showSpotifyPanel",
-        "showVoiceIsland", "showCallControls", "showScreenShareIsland", "morphNotifications"]);
+        "showVoiceIsland", "showCallControls", "showCallParticipants", "showScreenShareIsland", "morphNotifications"]);
     assert.ok(fields.every(field => f.definitions[field.key]?.type === "switch"));
     assert.equal(fixture({}, host => { delete host.ui.addUserPanel; }).island, undefined);
 });
