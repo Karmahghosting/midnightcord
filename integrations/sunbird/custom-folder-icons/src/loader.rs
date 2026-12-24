@@ -39,6 +39,8 @@ const VERIFIED_RENDERERS: &[(&str, &str)] = &[
     ("2026.12.16.1648", "05f43ce4298c37a6512a1b17c2fe42b3826dacc5"),
     ("2026.12.16.1719", "7416675a8a69504c0c27f6a9561f5d11b29b06fc"),
     ("2026.12.16.1750", "b2b82d143a7fbcd682dce9ada5149bd1c68c452d"),
+    // Same folder_icons renderer and folder_icon locator as b2b82d143a.
+    ("2026.12.24.1534", "389460bb5d974b2a92c2cd244d1b9669ecc2cbda"),
 ];
 
 pub(crate) fn supports_folder_icons(version: &str) -> bool {
@@ -89,6 +91,7 @@ mod tests {
             "2026.12.16.1648-05f43ce429",
             "2026.12.16.1719-7416675a8a",
             "2026.12.16.1750-b2b82d143a",
+            "2026.12.24.1534-389460bb5d",
         ] {
             assert!(supports_folder_icons(version), "{version}");
         }
@@ -106,6 +109,8 @@ mod tests {
             "2026.12.15.1832-5dce00a",
             "2026.12.14.1313-0000000",
             "2027.01.01.0010-3317fb4",
+            "2026.12.24.1534-389460bb5e",
+            "2026.12.24.1533-389460bb5d",
         ] {
             assert!(!supports_folder_icons(version), "{version}");
         }
