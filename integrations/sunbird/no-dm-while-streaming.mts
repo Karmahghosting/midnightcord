@@ -61,6 +61,9 @@ onSharingChange?: (listener: (account?: string) => void) => () => void) {
         suppress(scope: MessageLogPlace, channelKind?: unknown) {
             return scope.guildId === null && suppress(scope.accountId, channelKind);
         },
-        module: { title: "NoDMWhileStreaming", description: "Masque les nouvelles alertes de MP pendant ton partage Discord ou en mode Streamer manuel." }
+        module: {
+            title: "NoDMWhileStreaming", refresh: refreshSidebar,
+            description: "Masque les nouvelles alertes de MP pendant ton partage Discord ou en mode Streamer manuel."
+        }
     };
 }

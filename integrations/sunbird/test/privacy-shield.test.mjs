@@ -145,6 +145,27 @@ test("streaming filters native MP notifications and holds the sidebar only for t
     assert.deepEqual(changes.slice(6), ["dm.conversations", "restore"]);
 });
 
+test("native settings loaded after registration restore the saved manual mode exactly once", () => {
+    const f = fixture();
+    const saved = {};
+    let rowsHidden = 0;
+    const plugin = registerNoDmWhileStreaming({
+        settings: { define() { return saved; } },
+        ui: {
+            supportsHiddenConversations: true,
+            hide() { rowsHidden++; return () => { rowsHidden--; }; }
+        }
+    }, {}, f.shield.isSharing, f.shield.onSharingChange);
+    assert.equal(rowsHidden, 0);
+    Object.assign(saved, { noDmWhileStreamingEnabled: true, noDmWhileStreamingManual: true, noDmWhileStreamingSidebar: true });
+    plugin.module.refresh();
+    plugin.module.refresh();
+    assert.equal(rowsHidden, 1);
+    saved.noDmWhileStreamingManual = false;
+    plugin.module.refresh();
+    assert.equal(rowsHidden, 0);
+});
+
 test("manual protection works without the new sidebar API and never offers an inert sidebar switch", () => {
     const f = fixture();
     const settings = { noDmWhileStreamingEnabled: true, noDmWhileStreamingManual: true };
