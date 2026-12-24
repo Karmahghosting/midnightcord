@@ -2,10 +2,11 @@
 
 use std::cell::RefCell;
 use exports::sunbird::plugin::rewrite_handler::Verdict;
-use rules::Rules;
+use rules::{Key, Recent, Rules};
 use sunbird::plugin::{
+    entities::MessageFlags,
     gateway::{Filter, Payload, Subscription},
-    host::{current_user, foreground_user},
+    host::{current_user, foreground_user, now},
     json::{Kind, Value},
     rewrite::intercept,
     ui::toast,
@@ -24,6 +25,7 @@ struct Options {
 
 struct Active {
     rules: Rules,
+    recent: Recent,
     _subscriptions: [Subscription; 2],
 }
 
@@ -38,10 +40,12 @@ fn configure(options: Options) -> Result<(), String> {
             *current = None;
         } else if let Some(active) = current {
             active.rules = rules;
+            active.recent = Recent::default();
         } else {
             let all = Filter { channel: None, guild: None, author: None };
             *current = Some(Active {
                 rules,
+                recent: Recent::default(),
                 _subscriptions: [
                     intercept(1, Event::MessageCreate.name(), all).map_err(|e| e.name().to_owned())?,
                     intercept(2, Event::MessageUpdate.name(), all).map_err(|e| e.name().to_owned())?,
@@ -79,21 +83,36 @@ impl Plugin for MidnightcordSilenceUsers {
         }
     }
 
+    async fn account_switched(_user: u64) {
+        ACTIVE.with_borrow_mut(|slot| {
+            if let Some(active) = slot { active.recent = Recent::default(); }
+        });
+    }
+
     fn rewrite(tag: u32, payload: &Payload) -> Verdict {
-        if !matches!(tag, 1 | 2) || payload.guild().is_none() {
-            return Verdict::Keep;
-        }
+        if !matches!(tag, 1 | 2) { return Verdict::Keep; }
+        let Some(account) = foreground_user().filter(|id| current_user() == Some(*id)) else { return Verdict::Keep };
         let Some(message) = payload.message() else { return Verdict::Keep };
+        let Some(guild) = payload.guild() else { return Verdict::Keep };
+        let json = message.json();
         let author = message.author().and_then(|user| user.id());
-        let eligible = ACTIVE.with_borrow(|slot| {
-            slot.as_ref().is_some_and(|active| {
-                active.rules.applies(current_user(), foreground_user(), author, payload.guild())
-            })
+        let webhook = json.get("webhook_id").is_some_and(|id| id.kind() != Kind::Null);
+        let eligible = ACTIVE.with_borrow_mut(|slot| {
+            let Some(active) = slot else { return false };
+            let confirmed = if tag == 2 && !webhook && author.is_none() && json.get("author").is_none() {
+                None
+            } else {
+                Some(!webhook && active.rules.applies(Some(account), Some(account), author, Some(guild)))
+            };
+            let (Some(channel), Some(message)) = (message.channel(), message.id()) else {
+                return confirmed == Some(true);
+            };
+            active.recent.applies(Key { account, guild, channel, message }, now(), confirmed)
         });
         if eligible {
-            let json = message.json();
-            if json.get("webhook_id").is_none_or(|id| id.kind() == Kind::Null) {
-                rules::silence(&json);
+            rules::silence(&json);
+            if json.get("flags").is_some_and(|v| v.kind() == Kind::Number && v.unsigned().is_some()) {
+                let _ = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS);
             }
         }
         Verdict::Keep

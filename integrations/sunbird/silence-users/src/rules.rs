@@ -1,8 +1,52 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MIN: u64 = 10_000_000_000_000_000;
+const MAX_RECENT: usize = 1_024;
+const TTL_MS: u64 = 15 * 60_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key {
+    pub account: u64,
+    pub guild: u64,
+    pub channel: u64,
+    pub message: u64,
+}
+
+// Keep only the ids of confirmed muted messages. A later authorless
+// MESSAGE_UPDATE can refer to one of them without storing message content.
+#[derive(Default)]
+pub struct Recent(BTreeMap<Key, u64>);
+
+impl Recent {
+    pub fn applies(&mut self, key: Key, now: u64, confirmed: Option<bool>) -> bool {
+        if [key.account, key.guild, key.channel, key.message].into_iter().any(|id| id < MIN) {
+            return false;
+        }
+        match confirmed {
+            Some(false) => {
+                self.0.remove(&key);
+                false
+            }
+            Some(true) => {
+                if self.0.len() >= MAX_RECENT && !self.0.contains_key(&key)
+                    && let Some((&oldest, _)) = self.0.iter().min_by_key(|(_, seen)| **seen)
+                {
+                    self.0.remove(&oldest);
+                }
+                self.0.insert(key, now);
+                true
+            }
+            None => {
+                let Some(&seen) = self.0.get(&key) else { return false };
+                if now >= seen && now - seen < TTL_MS { return true; }
+                self.0.remove(&key);
+                false
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Rules(BTreeSet<u64>);
@@ -51,6 +95,37 @@ mod tests {
     const ME: u64 = MIN + 1;
     const SENDER: u64 = MIN + 2;
     const SERVER: u64 = MIN + 3;
+    const KEY: Key = Key { account: ME, guild: SERVER, channel: MIN + 4, message: MIN + 5 };
+
+    #[test]
+    fn edits_without_an_author_require_a_recent_matching_muted_message() {
+        let mut recent = Recent::default();
+        assert!(!recent.applies(KEY, 10, None));
+        assert!(recent.applies(KEY, 10, Some(true)));
+        assert!(recent.applies(KEY, 11, None));
+        for other in [Key { account: SENDER, ..KEY }, Key { guild: ME, ..KEY },
+            Key { channel: SERVER, ..KEY }, Key { message: ME, ..KEY }] {
+            assert!(!recent.applies(other, 11, None));
+        }
+        assert!(!recent.applies(KEY, 10 + TTL_MS, None));
+        assert!(recent.applies(KEY, 20, Some(true)));
+        assert!(!recent.applies(KEY, 19, None));
+        assert!(recent.applies(KEY, 20, Some(true)));
+        assert!(!recent.applies(KEY, 21, Some(false)));
+        assert!(!recent.applies(KEY, 22, None));
+    }
+
+    #[test]
+    fn cache_drops_the_oldest_record_and_rejects_malformed_keys() {
+        let mut recent = Recent::default();
+        assert!(!recent.applies(Key { message: 0, ..KEY }, 0, Some(true)));
+        for i in 0..=MAX_RECENT as u64 {
+            assert!(recent.applies(Key { message: KEY.message + i, ..KEY }, i, Some(true)));
+        }
+        assert_eq!(recent.0.len(), MAX_RECENT);
+        assert!(!recent.applies(KEY, 10_000, None));
+        assert!(recent.applies(Key { message: KEY.message + 1, ..KEY }, 10_000, None));
+    }
 
     #[test]
     fn only_muted_guild_authors_on_verified_accounts() {
