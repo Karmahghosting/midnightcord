@@ -15,10 +15,11 @@ const joined = new Date(start + 500).toISOString();
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture(options = {}) {
-    let time = start, account = one, onJoin, onSwitch, onUnload, menu, removed = 0;
+    let time = start, account = one, onJoin, onApproval, onSwitch, onUnload, menu, removed = 0;
     const titles = [], definitions = {};
     const calls = [], writes = [], values = {}, unconfirmed = options.result ?? "applied";
     const guildCreate = Symbol();
+    const guildJoinRequestUpdate = Symbol();
     const member = (id = account, extra = {}) => ({ user: { id }, joined_at: joined, ...extra });
     const defaultResponse = () => ({ ok: true, text: () => JSON.stringify(member()) });
     let respond = defaultResponse;
@@ -46,8 +47,11 @@ function fixture(options = {}) {
                 }
             })
         },
-        gateway: { guildCreate },
-        on(signal, callback) { assert.equal(signal, guildCreate); onJoin = callback; },
+        gateway: { guildCreate, ...(options.approvals && { guildJoinRequestUpdate }) },
+        on(signal, callback) {
+            if (signal === guildJoinRequestUpdate) onApproval = callback;
+            else { assert.equal(signal, guildCreate); onJoin = callback; }
+        },
         onAccountSwitch(callback) { onSwitch = callback; },
         onUnload(callback) { onUnload = callback; }
     }, options.defaults ?? { enabled: true }, () => time);
@@ -59,6 +63,7 @@ function fixture(options = {}) {
         when(clock) { time = clock; },
         onRead(response) { respond = response; },
         emit(extra = {}) { onJoin({ id: guild, owner_id: owner, joined_at: joined, ...extra }); },
+        approve(extra = {}) { onApproval({ guild_id: guild, status: "APPROVED", request: { user_id: one }, ...extra }); },
         changeAccount(next, beforeSelection = false) {
             if (beforeSelection) onSwitch(next);
             account = next;
@@ -79,6 +84,86 @@ test("applies only the opted-in, newly joined guild's personal notification pref
         muted: false, suppressEveryone: true, suppressRoles: true, suppressHighlights: true,
         muteScheduledEvents: true, messageNotifications: "mentions"
     }]]);
+});
+
+test("an approved request uses the actual membership time and deduplicates approval and guild events", async () => {
+    const f = fixture({ approvals: true });
+    f.when(start + 1_000);
+    f.approve({ request: { user_id: one, guild_id: guild, created_at: new Date(start - 86400000).toISOString() } });
+    f.approve();
+    await flush();
+    f.emit();
+    f.approve();
+    await flush();
+    assert.deepEqual(f.calls, [[one, "/users/@me/guilds/" + guild + "/member"]]);
+    assert.deepEqual(f.writes[0].slice(0, 3), [one, guild, joined]);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.menu.visible(context), true);
+    f.when(start + 120_501);
+    assert.equal(f.menu.visible(context), false);
+});
+
+test("an approval never replays an unconfirmed guild write, even if the approval read finishes last", async () => {
+    const f = fixture({ approvals: true, result: "unconfirmed" });
+    const waiting = Promise.withResolvers();
+    f.when(start + 1_000);
+    f.onRead(() => waiting.promise);
+    f.approve();
+    f.onRead(() => ({ ok: true, text: () => JSON.stringify(f.member()) }));
+    f.emit();
+    await flush();
+    waiting.resolve({ ok: true, text: () => JSON.stringify(f.member()) });
+    await flush();
+    f.approve();
+    await flush();
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.menu.visible(context), false);
+});
+
+test("only the current account's approved application to one valid guild can trigger a read", async () => {
+    const f = fixture({ approvals: true });
+    f.when(start + 1_000);
+    for (const extra of [
+        { request: { user_id: two } }, { request: { user_id: one, guild_id: two } }, { request: null },
+        { status: "PENDING" }, { status: "REJECTED" }, { guild_id: "@me" }, { guild_id: null }
+    ]) f.approve(extra);
+    f.set("newGuildSettingsEnabled", false);
+    f.approve();
+    await flush();
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.writes.length, 0);
+});
+
+test("an approval without matching, current and recent membership is ignored", async () => {
+    for (const extra of [
+        { user: { id: two } }, { guild_id: two }, { pending: true }, { pending: "false" },
+        { joined_at: "invalid" }, { joined_at: new Date(start - 1).toISOString() }, { joined_at: new Date(start + 1_001).toISOString() }
+    ]) {
+        const f = fixture({ approvals: true });
+        f.when(start + 1_000);
+        f.onRead(() => ({ ok: true, text: () => JSON.stringify(f.member(one, extra)) }));
+        f.approve();
+        await flush();
+        assert.equal(f.writes.length, 0);
+        assert.equal(f.menu.visible(context), false);
+    }
+});
+
+test("pending approvals expire and are discarded on account, preferences or lifecycle changes", async () => {
+    for (const invalidate of [f => { f.changeAccount(two); f.changeAccount(one); }, f => f.set("newGuildSettingsMute", false),
+        f => f.when(start + 121_000), f => f.unload()]) {
+        const f = fixture({ approvals: true });
+        const waiting = Promise.withResolvers();
+        f.when(start + 1_000);
+        f.onRead(() => waiting.promise);
+        f.approve();
+        invalidate(f);
+        waiting.resolve({ ok: true, text: () => JSON.stringify(f.member()) });
+        await flush();
+        assert.equal(f.calls.length, 1);
+        assert.equal(f.writes.length, 0);
+    }
 });
 
 test("the guild menu explicitly reapplies changed preferences after a fresh scoped membership read", async () => {

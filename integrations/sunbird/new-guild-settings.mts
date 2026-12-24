@@ -33,7 +33,7 @@ interface Host {
         applyNewGuildNotificationsForForeground?(account: string, guild: string, joinedAt: string, settings: Preferences):
             Promise<"applied" | "refused" | "unconfirmed">;
     };
-    gateway?: { guildCreate?: unknown; };
+    gateway?: { guildCreate?: unknown; guildJoinRequestUpdate?: unknown; };
     ui?: {
         addMenuAction?(options: {
             target: "guild"; label: string; visible(context: GuildMenu): boolean; onPress(context: GuildMenu): void;
@@ -80,13 +80,14 @@ function joinCandidate(event: unknown, account: string) {
     return { guild, joined };
 }
 
-function ownJoinedAt(response: ReadResponse, account: string, guild: string, expected: number) {
+function ownJoinedAt(response: ReadResponse, account: string, guild: string, expected?: number) {
     if (!response.ok) return;
     const text = response.text();
     if (typeof text !== "string" || text.length > maxMembershipBytes) return;
     const member = object(JSON.parse(text));
-    if (!member || object(member.user)?.id !== account || (member.guild_id != null && member.guild_id !== guild)
-        || member.pending === true || typeof member.joined_at !== "string" || joinedTime(member.joined_at) !== expected) return;
+    if (!member || object(member.user)?.id !== account || (member.guild_id !== undefined && member.guild_id !== guild)
+        || (member.pending !== undefined && member.pending !== false) || typeof member.joined_at !== "string"
+        || (expected !== undefined && joinedTime(member.joined_at) !== expected)) return;
     return member.joined_at;
 }
 
@@ -99,6 +100,7 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
     const read = discord.getForForeground.bind(discord);
     const apply = discord.applyNewGuildNotificationsForForeground.bind(discord);
     const recent = new Map<string, Join>();
+    const approvals = new Map<string, number>();
     let offered: Join | undefined;
     let removeAction: (() => void) | undefined;
     let active = true;
@@ -119,6 +121,7 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
         generation++;
         epoch = now();
         offered = undefined;
+        approvals.clear();
         const previous = selected;
         selected = active ? (expectedAccount === undefined ? currentAccount() : expectedAccount ?? undefined) : undefined;
         if (!keepJoins || previous !== selected) recent.clear();
@@ -144,13 +147,16 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
         }
     });
 
-    function applyOnJoin(event: unknown) {
+    function enabledAccount() {
         const account = currentAccount();
         if (selected === undefined && expectedAccount === undefined) selected = account;
         if (!active || settings.newGuildSettingsEnabled !== true || !account || account !== selected || pending >= maxPending) return;
-        const candidate = joinCandidate(event, account);
+        return account;
+    }
+
+    function startJoin(account: string, candidate: { guild: string; joined: number; }, proof?: string) {
         const observed = now();
-        if (!candidate || candidate.joined < epoch || candidate.joined > observed || observed - candidate.joined > recentJoinMs) return;
+        if (candidate.joined < epoch || candidate.joined > observed || observed - candidate.joined > recentJoinMs) return;
         for (const [id, join] of recent) {
             if (observed - join.joined > recentJoinMs) recent.delete(id);
         }
@@ -158,7 +164,43 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
         if (previous ? previous.joined >= candidate.joined : recent.size >= maxTracked) return;
         const join: Join = { ...candidate, account, canReapply: false };
         recent.set(join.guild, join);
-        void applyPreferences(join, false);
+        void applyPreferences(join, false, proof);
+    }
+
+    function applyOnJoin(event: unknown) {
+        const account = enabledAccount();
+        if (!account) return;
+        const candidate = joinCandidate(event, account);
+        if (candidate) startJoin(account, candidate);
+    }
+
+    // An approved application may arrive without a fresh GUILD_CREATE. The request's
+    // creation time is not the join time. Only use the foreground member's joined_at.
+    async function applyOnApproval(event: unknown) {
+        const account = enabledAccount();
+        const payload = object(event);
+        const request = object(payload?.request);
+        const guild = payload?.guild_id;
+        if (!account || !isSnowflake(guild) || payload?.status !== "APPROVED" || request?.user_id !== account
+            || (request.guild_id !== undefined && request.guild_id !== guild) || approvals.has(guild)) return;
+        const previous = recent.get(guild);
+        if (previous && current(previous)) return;
+        const expected = generation;
+        const valid = () => generation === expected && selected === account && currentAccount() === account
+            && active && settings.newGuildSettingsEnabled === true;
+        approvals.set(guild, expected);
+        pending++;
+        let proof: string | undefined;
+        try {
+            const member = await read(account, "/users/@me/guilds/" + guild + "/member");
+            if (valid()) proof = ownJoinedAt(member, account, guild);
+        } catch { return; }
+        finally {
+            pending--;
+            if (approvals.get(guild) === expected) approvals.delete(guild);
+        }
+        const joined = joinedTime(proof);
+        if (joined !== undefined && valid()) startJoin(account, { guild, joined }, proof);
     }
 
     function current(join: Join) {
@@ -167,7 +209,7 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
             && selected === join.account && currentAccount() === join.account && elapsed >= 0 && elapsed <= recentJoinMs;
     }
 
-    async function applyPreferences(join: Join, manual: boolean) {
+    async function applyPreferences(join: Join, manual: boolean, proof?: string) {
         if (pending >= maxPending || !current(join)) return;
         const { account, guild, joined } = join;
         const expected = generation;
@@ -183,9 +225,11 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
         join.canReapply = false;
         pending++;
         try {
-            const member = await read(account, "/users/@me/guilds/" + guild + "/member");
-            if (!stillCurrent()) return;
-            const proof = ownJoinedAt(member, account, guild, joined);
+            if (!proof) {
+                const member = await read(account, "/users/@me/guilds/" + guild + "/member");
+                if (!stillCurrent()) return;
+                proof = ownJoinedAt(member, account, guild, joined);
+            }
             if (!proof || !stillCurrent()) return notice(unavailable);
             const level = settings.newGuildSettingsMessages;
             // A thrown or unconfirmed write may already have reached Discord. Do not offer a replay.
@@ -237,6 +281,9 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
         try { removeAction?.(); } catch { }
     });
     host.on(gateway.guildCreate, applyOnJoin);
+    if (gateway.guildJoinRequestUpdate != null) {
+        try { host.on(gateway.guildJoinRequestUpdate, event => { void applyOnApproval(event); }); } catch { }
+    }
     return {
         title: "Notifications des nouveaux serveurs",
         description: "Applique tes préférences de notification quand tu rejoins un serveur."
