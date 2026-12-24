@@ -21,7 +21,8 @@ interface Host extends MemberVoiceCountHost {
         addMenuAction?(options: {
             target: "channel"; label: string; visible(context: MenuContext): boolean; onPress(context: MenuContext): void;
         }): (() => void) | undefined;
-        notify?(options: { title: string; body: string; }): (() => void) | undefined;
+        notify?(options: { title: string; body: string; onPress?(): void; }): (() => void) | undefined;
+        openUrl?(url: string): void;
         toast?(text: string): void;
     };
 }
@@ -47,12 +48,15 @@ export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; }
     const currentPlace = ui.currentPlace.bind(ui);
     const addMenu = ui.addMenuAction.bind(ui);
     const notify = ui.notify.bind(ui);
+    const navigate = ui.openUrl?.bind(ui);
     const sql = stores.sql.bind(stores);
     const sleep = host.sleep.bind(host);
     const roster = createMemberVoiceCount(host, enabled, false);
     if (!roster) return;
     let active = true;
     let request: Request | undefined;
+    let offer: Request | undefined;
+    let dismiss: (() => void) | undefined;
     let menu: (() => void) | undefined;
     let account: string | null | undefined;
 
@@ -84,14 +88,20 @@ export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; }
         }
     }
 
-    function current(expected: Request) {
+    function inScope(expected: Request) {
         const scope = foreground();
-        return request === expected && enabled() && expected.scope.accountId === scope?.accountId && expected.scope.guildId === scope.guildId;
+        return enabled() && expected.scope.accountId === scope?.accountId && expected.scope.guildId === scope.guildId;
     }
 
-    function cancel() { request = undefined; }
+    function current(expected: Request) { return request === expected && inScope(expected); }
+    function cancel() {
+        request = offer = undefined;
+        const close = dismiss;
+        dismiss = undefined;
+        try { close?.(); } catch { }
+    }
     function cancelFromSettings() {
-        if (!enabled() || !request) return;
+        if (!enabled() || (!request && !offer)) return;
         cancel();
         toast("Attente annulée.");
     }
@@ -109,6 +119,34 @@ export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; }
                 || !Number.isSafeInteger(room.capacity) || room.capacity < 1 || room.capacity > 99) return;
             return { capacity: room.capacity, name: safeProfileName(room.name) || "Le salon vocal" };
         } catch { }
+    }
+
+    function announce(expected: Request, room: Room) {
+        const title = "Une place est libre en vocal";
+        if (!navigate) {
+            notify({ title, body: `Tu peux rejoindre ${room.name} depuis la liste des salons.` });
+            return;
+        }
+        offer = expected;
+        const began = now();
+        const available = () => offer === expected && inScope(expected) && now() >= began && now() - began < 15_000;
+        let claimed = false;
+        dismiss = notify({ title, body: `Ouvrir ${room.name} dans Discord.`, onPress() {
+            if (claimed || !available()) return;
+            claimed = true;
+            const { scope } = expected;
+            void readRoom(scope).then(latest => {
+                if (!available()) return;
+                const state = roster?.occupancy(scope, scope.channelId);
+                if (!latest || latest.capacity !== room.capacity || !state || state.joined || state.count >= latest.capacity) {
+                    return toast("Cette place n’est plus disponible.");
+                }
+                // A Discord channel link only navigates. Joining is still a native user action.
+                navigate(`discord://-/channels/${scope.guildId}/${scope.channelId}`);
+            }).catch(() => {
+                if (available()) toast("Impossible d’ouvrir ce salon vocal.");
+            }).finally(() => { if (offer === expected) cancel(); });
+        } });
     }
 
     async function wait(expected: Request) {
@@ -133,7 +171,7 @@ export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; }
             const latest = roster?.occupancy(scope, scope.channelId);
             if (!latest || latest.joined) return;
             if (latest.count >= room.capacity) continue;
-            notify({ title: "Une place est libre en vocal", body: `Tu peux rejoindre ${latestRoom.name} depuis la liste des salons.` });
+            announce(expected, latestRoom);
             return;
         }
     }
@@ -142,10 +180,11 @@ export function registerWaitForSlot(host: Host, defaults: { enabled?: boolean; }
         const scope = selection(ctx);
         if (!scope || !roster?.occupancy(scope, scope.channelId)) return;
         if (request?.scope.channelId === scope.channelId && current(request)) return;
+        cancel();
         const expected = request = { scope };
         void wait(expected).catch(() => {
             if (current(expected)) toast("Impossible de surveiller ce salon vocal.");
-        }).finally(() => { if (request === expected) cancel(); });
+        }).finally(() => { if (request === expected) request = undefined; });
     }
 
     function refresh() {

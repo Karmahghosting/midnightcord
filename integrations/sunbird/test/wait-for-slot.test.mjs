@@ -19,7 +19,7 @@ const voiceAccess = (1n << 20n) | (1n << 10n);
 const key = (server, id) => server.padStart(20, "0") + ":" + id.padStart(20, "0");
 const menuContext = { id: channel, channelId: channel, guildId: guild, currentUserId: account, target: "channel" };
 
-function fixture(t, { enabled = true, support = true, holdPermissions } = {}) {
+function fixture(t, { enabled = true, support = true, holdPermissions, openUrl } = {}) {
     const database = new DatabaseSync(":memory:");
     t.after(() => database.close());
     database.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB);"
@@ -65,6 +65,7 @@ function fixture(t, { enabled = true, support = true, holdPermissions } = {}) {
                 return () => { menu.closed = true; };
             },
             notify(options) { notices.push(options); },
+            openUrl,
             toast(value) { toasts.push(value); }
         },
         settings: { define(spec) { schema = spec; return prefs; } },
@@ -89,6 +90,7 @@ function fixture(t, { enabled = true, support = true, holdPermissions } = {}) {
         draw(id = channel) { return render?.({ channelId: id, currentUserId: account, visible: true }); },
         switchTo(value) { place.currentUserId = value; for (const fn of accountSwitch) fn(value); },
         goTo(value) { place.guildId = value; },
+        advance(ms) { clock += ms; },
         unload() { for (const fn of unloads) fn(); },
         async tick() {
             const index = sleeps.findIndex(entry => entry.ms === 500);
@@ -197,4 +199,57 @@ test("keeps waiting when the room fills again during the fresh permission check"
     f.observe("voice", voice(second, null));
     await f.tick();
     assert.equal(f.notices.length, 1);
+});
+
+async function offer(t, holdPermissions) {
+    const opened = [];
+    const f = fixture(t, { openUrl(url) { opened.push(url); }, holdPermissions });
+    await seed(f);
+    f.press();
+    await setImmediate();
+    f.observe("voice", voice(member, null));
+    await f.tick();
+    assert.equal(f.notices.length, 1);
+    assert.deepEqual(opened, []);
+    return { f, opened, click: f.notices[0].onPress };
+}
+
+test("the banner opens the verified room on explicit click only, and only once", async t => {
+    const { f, opened, click } = await offer(t);
+    click();
+    click();
+    await setImmediate();
+    assert.deepEqual(opened, [`discord://-/channels/${guild}/${channel}`]);
+    assert.equal(f.queries.length, 4);
+});
+
+test("the free-slot action becomes inert when stale or the room can no longer be joined", async t => {
+    for (const reason of ["permission", "full", "joined", "guild", "account", "cancel", "disable", "unload", "expired", "replaced"]) {
+        const { f, click, opened } = await offer(t);
+        if (reason === "permission") f.guildRecord(1n << 10n);
+        if (reason === "full") f.observe("voice", voice(member, channel));
+        if (reason === "joined") f.observe("voice", voice(account, channel));
+        if (reason === "guild") f.goTo(otherGuild);
+        if (reason === "account") { f.switchTo(owner); f.switchTo(account); }
+        if (reason === "cancel") f.cancel();
+        if (reason === "disable") { f.enable(false); f.enable(true); }
+        if (reason === "unload") f.unload();
+        if (reason === "expired") f.advance(15_000);
+        if (reason === "replaced") f.press();
+        click();
+        await setImmediate();
+        assert.deepEqual(opened, [], reason);
+    }
+});
+
+test("a delayed click cannot open the room after an account switch", async t => {
+    const pending = Promise.withResolvers();
+    let reads = 0;
+    const { f, opened, click } = await offer(t, () => { if (++reads === 3) return pending.promise; });
+    click();
+    assert.equal(reads, 3);
+    f.switchTo(owner);
+    pending.resolve();
+    await setImmediate();
+    assert.deepEqual(opened, []);
 });
