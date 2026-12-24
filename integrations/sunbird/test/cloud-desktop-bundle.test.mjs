@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
 import { build } from "esbuild";
+import { strFromU8, unzipSync } from "fflate";
 
 import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
 import { localCloud } from "./local-cloud.mjs";
@@ -18,6 +19,15 @@ const nativeHash = process.env.MIDNIGHTCORD_TEST_CLOUD_DLL_SHA256;
 const library = "dist/sunbird/native/Midnightcord-CloudEntropy-x64.dll";
 const settingsPath = "/v1/cloud/data/settings";
 
+async function packagedCoordinator() {
+    const archive = await readFile("dist/sunbird/Midnightcord-Sunbird-local.zip");
+    const coordinators = Object.values(unzipSync(archive, {
+        filter: file => /^plugins\/Midnightcord-(?:DesktopSuite|CloudBidirectional)\.js$/.test(file.name)
+    }));
+    assert.equal(coordinators.length, 1, "The local package must include exactly one desktop coordinator");
+    return strFromU8(coordinators[0]);
+}
+
 test("the desktop Cloud button pairs without commands and resumes a two-way merge without replaying it", { timeout: 20000 }, async t => {
     const { request, transport } = await localCloud(t);
     const sha256 = nativeHash || "ab".repeat(32);
@@ -25,7 +35,7 @@ test("the desktop Cloud button pairs without commands and resumes a two-way merg
         assert.equal(process.platform, "win32");
         assert.equal(createHash("sha256").update(await readFile(library)).digest("hex"), nativeHash);
     }
-    const source = nativeHash ? await readFile("dist/sunbird/Midnightcord-DesktopSuite.js", "utf8") : (await build({
+    const source = nativeHash ? await packagedCoordinator() : (await build({
         entryPoints: ["integrations/sunbird/desktop-suite-entry.mjs"], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020", mainFields: ["main"],
         define: {

@@ -862,7 +862,7 @@ Une association Cloud déjà enregistrée repart automatiquement après une pann
 
 ### Vérifier la synchro Windows hors de Discord
 
-Après la compilation avec `--native-local-libraries`, exécute ce test en PowerShell avec Python et l’empreinte SHA-256 de la DLL Cloud que tu viens de compiler.
+Après la compilation avec `--native-local-libraries`, exécute ce test en PowerShell avec Python et l’empreinte SHA-256 de la DLL Cloud que tu viens de compiler. Le test charge le coordinateur inclus dans `Midnightcord-Sunbird-local.zip`, y compris quand il porte le nom `Midnightcord-CloudBidirectional.js` avec `--desktop-suite`.
 
 ```powershell
 $env:MIDNIGHTCORD_TEST_CLOUD_DLL_SHA256 = (Get-FileHash ./dist/sunbird/native/Midnightcord-CloudEntropy-x64.dll).Hash.ToLowerInvariant()
