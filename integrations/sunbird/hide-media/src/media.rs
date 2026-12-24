@@ -76,8 +76,7 @@ impl Hidden {
 }
 
 fn eligible(message: &Value) -> bool {
-    // Voice messages, ephemeral or incomplete rows and Components V2 (which
-    // can include the message text) do not have a safe accessory-only view.
+    // Voice messages, ephemeral or incomplete rows stay intact.
     let flags = match message.get("flags") {
         None => 0,
         Some(value) => match value.as_u64() {
@@ -85,7 +84,7 @@ fn eligible(message: &Value) -> bool {
             None => return false,
         },
     };
-    flags & ((1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 13) | (1 << 15) | (1 << 17)) == 0
+    flags & ((1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 13) | (1 << 17)) == 0
         && message.get("type").is_none_or(|value| matches!(value.as_u64(), Some(0 | 19)))
         && ["deleted", "redacted"].iter().all(|key| {
             message.get(key).is_none_or(|value| value.is_null() || value.as_bool() == Some(false))
@@ -93,9 +92,77 @@ fn eligible(message: &Value) -> bool {
         && message.get("deleted_at").is_none_or(Value::is_null)
 }
 
+// V2 puts the message text inside components. Keep text and controls intact,
+// including the surrounding container's spoiler state. Work on a private copy
+// so unknown component layouts never lead to a partially rewritten message.
+fn filter_components(list: &mut Vec<Value>, inside_container: bool) -> Option<bool> {
+    if !(1..=40).contains(&list.len()) { return None; }
+    let mut changed = false;
+    for mut item in std::mem::take(list) {
+        match item["type"].as_u64()? {
+            1 if item["components"].is_array() => {}
+            10 if item["content"].is_string() => {}
+            14 => {}
+            9 => {
+                let accessory = item["accessory"]["type"].as_u64()?;
+                let text = item["components"].as_array_mut()?;
+                if !(1..=3).contains(&text.len())
+                    || text.iter().any(|row| row["type"] != 10 || !row["content"].is_string())
+                {
+                    return None;
+                }
+                match accessory {
+                    2 => {}
+                    11 => {
+                        // Sections require an accessory. Keep their text as
+                        // ordinary text displays in the same container.
+                        list.append(text);
+                        changed = true;
+                        continue;
+                    }
+                    _ => return None,
+                }
+            }
+            12 => {
+                let items = item["items"].as_array()?;
+                if !(1..=10).contains(&items.len()) || items.iter().any(|v| !v["media"]["url"].is_string()) {
+                    return None;
+                }
+                changed = true;
+                continue;
+            }
+            13 if item["file"]["url"].is_string() => {
+                changed = true;
+                continue;
+            }
+            17 if !inside_container => changed |= filter_components(item["components"].as_array_mut()?, true)?,
+            _ => return None,
+        }
+        list.push(item);
+    }
+    if list.is_empty() {
+        list.push(serde_json::json!({"type": 10, "content": "Médias masqués"}));
+    }
+    (list.len() <= 40).then_some(changed)
+}
+
 fn remove_media(message: &mut Value) -> Option<Vec<&'static str>> {
     if !eligible(message) { return None; }
     let mut keys = Vec::new();
+    if message["flags"].as_u64().unwrap_or(0) & (1 << 15) != 0 {
+        if !message["content"].is_null() && message["content"] != "" { return None; }
+        if !filter_components(message["components"].as_array_mut()?, false)? { return Some(keys); }
+        keys.push("components");
+        if let Some(files) = message.get_mut("attachments").filter(|row| !row.is_null()) {
+            let files = files.as_array_mut()?;
+            if !files.iter().all(Value::is_object) { return None; }
+            if !files.is_empty() {
+                files.clear();
+                keys.push("attachments");
+            }
+        }
+        return Some(keys);
+    }
     for key in FIELDS {
         let Some(value) = message.get_mut(key) else { continue };
         if value.is_null() { continue; }
@@ -196,6 +263,33 @@ mod tests {
         assert_eq!(local["message_snapshots"], json!([{"other":17,"message":{
             "content":"légende","attachments":[],"embeds":[]
         }}]));
+    }
+
+    #[test]
+    fn component_media_is_hidden_without_losing_text_spoilers_or_controls() {
+        let mut hidden = Hidden::read(TARGET.owner, None).unwrap();
+        hidden.change(TARGET, true);
+        let mut incoming = row();
+        incoming["flags"] = json!(1 << 15);
+        incoming["content"] = json!("");
+        let text = json!({"type":10,"id":2,"content":"Un texte intact"});
+        let control = json!({"type":1,"components":[{"type":2,"label":"OK"}]});
+        let gallery = json!({"type":12,"items":[{"media":{"url":"attachment://pic.png"}}]});
+        incoming["components"] = json!([{"type":17,"spoiler":true,"components":[
+            {"type":9,"components":[text],"accessory":{"type":11,"media":{"url":"attachment://pic.png"}}},
+            gallery, control, {"type":13,"file":{"url":"attachment://note.pdf"}}
+        ]}]);
+        let local = display(&hidden, &incoming);
+        assert_eq!(local["components"], json!([{"type":17,"spoiler":true,"components":[text,control]}]));
+        assert_eq!(local["attachments"], json!([]));
+        incoming["components"] = json!([gallery]);
+        assert_eq!(display(&hidden, &incoming)["components"], json!([{"type":10,"content":"Médias masqués"}]));
+        for invalid in [json!({"type":12,"items":[null]}), json!({"type":42}), json!({"type":17,"components":[]})] {
+            incoming["components"] = json!([gallery,invalid]);
+            assert!(replacements(&incoming.to_string(), TARGET).is_none());
+        }
+        incoming["components"] = json!([text, control]);
+        assert_eq!(display(&hidden, &incoming), incoming);
     }
 
     #[test]
