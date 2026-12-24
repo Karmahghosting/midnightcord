@@ -5,6 +5,9 @@
  */
 
 #[cfg(any(test, target_arch = "wasm32"))]
+#[path = "../../custom-emoji.rs"]
+mod custom_emoji;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod palette;
 
 #[cfg(target_arch = "wasm32")]

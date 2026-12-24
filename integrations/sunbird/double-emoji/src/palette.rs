@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+use crate::custom_emoji;
 use unicode_properties::emoji::{EmojiStatus, UnicodeEmoji, is_regional_indicator};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -23,8 +24,7 @@ impl Target {
     }
 }
 
-// One grapheme per button. Never accept arbitrary draft text, mentions or
-// markdown from the setting. Support joined figures, flags and keycaps.
+// One grapheme per Unicode button, including joined figures, flags and keycaps.
 fn emoji(cluster: &str) -> bool {
     if cluster.len() > 48 { return false; }
     let mut chars = cluster.chars();
@@ -52,13 +52,20 @@ fn emoji(cluster: &str) -> bool {
 }
 
 pub(crate) fn choices(value: &str) -> Result<Vec<String>, &'static str> {
-    let full = "La palette accepte jusqu’à 36 émojis Unicode.";
+    let full = "La palette accepte jusqu’à 36 émojis.";
     if value.len() > 4096 { return Err(full); }
     let text = if value.trim().is_empty() { DEFAULTS } else { value };
     let mut palette = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
     for token in text.split_whitespace() {
+        if let Some((_, id)) = custom_emoji::parse(token) {
+            if !ids.insert(id) { continue; }
+            if palette.len() == LIMIT { return Err(full); }
+            palette.push(token.to_owned());
+            continue;
+        }
         for cluster in token.graphemes(true) {
-            if !emoji(cluster) { return Err("La palette accepte uniquement des émojis Unicode."); }
+            if !emoji(cluster) { return Err("Utilise un émoji Unicode ou le code Discord <:nom:id>, séparés par des espaces."); }
             if palette.iter().any(|entry| entry == cluster) { continue; }
             if palette.len() == LIMIT { return Err(full); }
             palette.push(cluster.to_owned());
@@ -91,6 +98,16 @@ impl Palette {
         index < self.items.len() && self.selected & (1 << index) != 0
     }
 
+    pub fn label(&self, index: usize) -> String {
+        let value = &self.items[index];
+        let Some((name, id)) = custom_emoji::parse(value) else { return value.clone() };
+        if self.items.iter().any(|entry| custom_emoji::parse(entry).is_some_and(|(other, key)| other == name && key != id)) {
+            format!(":{name}: · {id}")
+        } else {
+            format!(":{name}:")
+        }
+    }
+
     pub fn press(
         &mut self, tag: u32, pressed: Option<Target>, current: Option<Target>,
         insert: impl FnOnce(&str) -> bool,
@@ -120,13 +137,32 @@ mod tests {
 
     #[test]
     fn cannot_insert_text_mentions_or_partial_sequences_from_settings() {
-        for bad in ["😂 @everyone", "<:custom:111111111111111111>", "👍🏻\u{202e}", "1", "*", "🇫", "🏽", "🔥\u{200d}", "🔥🏽"] {
+        for bad in ["😂 @everyone", "<:custom:111111111111111111>@here", "👍🏻\u{202e}", "1", "*", "🇫", "🏽", "🔥\u{200d}", "🔥🏽"] {
             assert!(choices(bad).is_err(), "{bad}");
         }
         let many: String = (0x1f600..0x1f600 + LIMIT as u32).filter_map(char::from_u32).collect();
         assert_eq!(choices(&many).unwrap().len(), LIMIT);
         assert!(choices(&(many + "🍎")).is_err());
         assert!(choices(&"👍".repeat(1025)).is_err());
+    }
+
+    #[test]
+    fn server_emoji_can_be_repeated_but_not_duplicated_under_an_alias() {
+        let mut p = Palette::new(STRIDE, HERE, "👍 <a:cat:123456789012345678> <:old:123456789012345678>").unwrap();
+        assert_eq!(p.items.len(), 2);
+        assert_eq!(p.label(0), "👍");
+        assert_eq!(p.label(1), ":cat:");
+        let mut draft = String::new();
+        for _ in 0..2 {
+            assert_eq!(p.press(STRIDE + 2, Some(HERE), Some(HERE), |code| {
+                draft.push_str(code);
+                true
+            }), Press::Inserted(1));
+        }
+        assert!(p.selected(1));
+        assert_eq!(draft, "<a:cat:123456789012345678>".repeat(2));
+        let names = Palette::new(STRIDE, HERE, "<:cat:123456789012345678> <:cat:123456789012345679>").unwrap();
+        assert_ne!(names.label(0), names.label(1));
     }
 
     #[test]

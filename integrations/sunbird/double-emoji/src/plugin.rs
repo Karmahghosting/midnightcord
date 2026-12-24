@@ -21,7 +21,7 @@ const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24
 struct Options {
     #[setting(
         key = "palette", title = "Émojis de la palette", multiline, default = "",
-        description = "Choisis jusqu’à 36 émojis Unicode. Laisse le champ vide pour retrouver la sélection par défaut."
+        description = "Jusqu’à 36 émojis Unicode ou codes Discord <:nom:id> et <a:nom:id>, séparés par des espaces. Vide pour la palette par défaut."
     )]
     palette: String,
 }
@@ -45,14 +45,15 @@ fn target(place: Place) -> Option<Target> {
 fn button(palette: &Palette, index: usize) -> Component {
     let selected = palette.selected(index);
     Component::Button(Button {
-        label: palette.items[index].clone(), icon: None,
+        label: palette.label(index), icon: None,
         style: if selected { ButtonStyle::Primary } else { ButtonStyle::Secondary },
         active: selected, disabled: false,
     })
 }
 
 fn show(palette: Palette) -> Result<Opened, UiError> {
-    let grid = Node::create(palette.root, &Component::Scroll(Scroll { max_height: Some(296), columns: 6 }))?;
+    let columns = if palette.items.iter().any(|entry| entry.starts_with('<')) { 2 } else { 6 };
+    let grid = Node::create(palette.root, &Component::Scroll(Scroll { max_height: Some(296), columns }))?;
     let mut buttons = Vec::with_capacity(palette.items.len());
     for index in 0..palette.items.len() {
         let node = Node::create(palette.root + 1 + index as u32, &button(&palette, index))?;
@@ -92,7 +93,7 @@ struct MidnightcordDoubleEmoji;
     grants: [],
     settings: Options,
     enabled: false,
-    description: "Ajoute au composeur une palette d’émojis Unicode qui reste ouverte après chaque insertion.",
+    description: "Ajoute au composeur une palette d’émojis Unicode et de serveur qui reste ouverte après chaque insertion.",
     author: "Midnightcord",
     version: "0.1.0",
 )]
