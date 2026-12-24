@@ -105,6 +105,7 @@ import { registerToastNotifications } from "./toast-notifications.mts";
 import { registerOwnUnsuppressEmbeds } from "./unsuppress-embeds.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
 import { registerTranslateReceived } from "./translate-received.mts";
+import { registerSpotifyActivityToggle } from "./spotify-activity-toggle.mts";
 import { registerSpotifyShareCommands } from "./spotify-share-commands.mts";
 import { registerShowSongName } from "./show-song-name.mts";
 import { registerCopyStatusUrls } from "./copy-status-urls.mts";
@@ -297,6 +298,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [ai && registerTranslateMessage(host, ai.getTranslationCompanion, preferences.Translate), "translateMessageEnabled"],
         [ai && registerTranslateReceived(withMessage(host, "translateReceivedEnabled", "translation"), ai.getTranslationCompanion,
             { ...preferences.Translate, filters: preferences.MessageTranslate }), "translateReceivedEnabled"],
+        [registerSpotifyActivityToggle(host, preferences.SpotifyActivityToggle), "spotifyActivityToggleEnabled"],
         [registerSpotifyShareCommands(host, preferences.SpotifyShareCommands), "spotifyShareCommandsEnabled"],
         [registerShowSongName(host, preferences.ShowSongName), "showSongNameEnabled"],
         [registerCopyStatusUrls(host, preferences.CopyStatusUrls), "copyStatusUrlsEnabled"],
