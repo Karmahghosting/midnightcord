@@ -173,7 +173,8 @@ test("Backpack exposes the same voice choice and preview as the native settings"
     fixture.backpack();
     const voice = items(fixture).find(({ label }) => label === fixture.schema.vcNarratorVoice.title);
     const preview = items(fixture).find(({ label }) => label === fixture.schema.vcNarratorSample.title);
-    assert.ok(voice && preview);
+    const phrase = items(fixture).find(({ label }) => label === fixture.schema.vcNarratorPreview.title);
+    assert.ok(voice && preview && phrase);
     voice.onPress();
     await setImmediate();
     assert.deepEqual(fixture.calls[0], ["load", library.url, library.sha256]);
@@ -184,6 +185,11 @@ test("Backpack exposes the same voice choice and preview as the native settings"
     preview.onPress();
     await setImmediate();
     assert.equal(speaks(fixture)[0].voice, "abcdef0123456789");
+    phrase.onPress();
+    await setImmediate();
+    assert.equal(fixture.choices[1].options.length, 7);
+    assert.equal(speaks(fixture)[1].text, "alex a quitté l’appel");
+    assert.equal(fixture.reads.length, 0);
     assert.equal(fixture.settings.vcNarratorEnabled, false);
     fixture.unload();
 });

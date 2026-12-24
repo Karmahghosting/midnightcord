@@ -5,12 +5,12 @@ Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midn
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Midnightcord | 69 | 14 | 55 | 138 |
-| Hérités | 102 | 51 | 125 | 278 |
-| Total | 171 | 65 | 180 | 416 |
+| Hérités | 102 | 50 | 126 | 278 |
+| Total | 171 | 64 | 181 | 416 |
 
 La jauge de [midnightcord.fr](https://midnightcord.fr/) mesure la part des plugins dont au moins une fonction a été portée. Elle additionne les colonnes « Partiels identifiés » et « À vérifier » et divise le résultat par le total. Pour chaque nouveau portage, déplacer le plugin dans sa ligne d’origine et actualiser la ligne Total au même commit. Le site relit ce tableau automatiquement.
 
-Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 180 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
+Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 181 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
 
 Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cfa6391270ecad36af3d3023c07d3eed67bad42) contient 81 composants WASM. Chacun a réussi un cycle d’activation, de désactivation et de réactivation dans le simulateur Windows de Sunbird. Plusieurs plugins utilisent le même composant. Le nombre de composants ne sert donc pas au calcul de la jauge.
 
@@ -23,6 +23,7 @@ Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnem
 - **[FriendCodes](friend-codes.mts)** — Création, copie et révocation confirmée, liste paginée et actualisable avec durée restante et échéance UTC. Le raccourci se trouve sous Accueil, l’onglet Ajouter un ami restant inaccessible à Sunbird.
 - **[KeepCurrentChannel](keep-current-channel.mts)** — Restauration immédiate du dernier salon vérifié de chaque compte, au démarrage ou au changement de compte. Les réponses tardives ne remplacent plus une navigation manuelle.
 - **[SpotifyShareCommands](spotify-share-commands.mts)** — Les commandes /track, /album et /artist rendent le lien au client avec le texte facultatif. Le bouton du composeur et Backpack préparent un brouillon. Le compte, le salon et la validité de l’écoute sont revérifiés.
+- **[VcNarrator](vc-narrator.mts)** — Sept modèles prévisualisables. Les déplacements annoncent la destination si elle est visible. Les conférences peuvent exclure les auditeurs. La restitution vocale Windows reste à écouter en session.
 
 ## Dernières intégrations
 
@@ -301,7 +302,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 
 ## Autres portages partiels
 
-Les quatre tableaux précédents détaillent 35 portages partiels. Les 30 autres figurent ci-dessous.
+Les quatre tableaux précédents détaillent 35 portages partiels. Les 29 autres figurent ci-dessous.
 
 - **BetterFolders** ([`70aa7011`](https://github.com/Karmahghosting/midnightcord/commit/70aa7011094c877c4835a16fc65dbfd8430b6014)) — Animation locale facultative de la colonne. Le placement des icônes de dossier reste à porter.
 - **BetterRoleContext** ([`14fed49`](https://github.com/Karmahghosting/midnightcord/commit/14fed49ab73e521c3a4ae5e7df2bf4166e8a20be)) — Accès depuis le serveur, le menu d’un membre, les réglages et Backpack. Filtrage des rôles et copie des identifiants même sans couleur. L’édition et le clic sur les pastilles de rôle restent dépendants du SDK.
@@ -329,7 +330,6 @@ Les quatre tableaux précédents détaillent 35 portages partiels. Les 30 autres
 - **SmartPingFilters** ([`62b7cd9`](https://github.com/Karmahghosting/midnightcord/commit/62b7cd946a6be2145903d196fb2bc4df11ee7449)) — Filtres Midnightcord et demande de silence des mentions privées sur le fork. Les alertes natives des serveurs et le contrôle des badges restent à porter.
 - **ToastNotifications** ([`99a0708a`](https://github.com/Karmahghosting/midnightcord/commit/99a0708a746610be84771b6f8d1c75e72c2494b5)) — Niveaux et sourdines du salon, de la catégorie et du serveur dans le cache vérifié. Les exceptions des amis et salons sélectionnés restent prioritaires. Suspension pendant le partage et en mode Streamer Midnightcord.
 - **UrlHighlighter** ([`1228f04`](https://github.com/Karmahghosting/midnightcord/commit/1228f04884c7d63d1121c592e288eb48e64e33fc)) — Couleur du texte facultative pour un message composé uniquement d’un lien correspondant. Pour les messages mixtes, le SDK ne sait pas isoler le lien et le domaine reste sous le texte.
-- **VcNarrator** ([`2e160d4`](https://github.com/Karmahghosting/midnightcord/commit/2e160d435bbd50206b599540321387160de3bda8)) — Option d’annonce des intervenants en conférence sans inclure les auditeurs. Vérifier la restitution vocale dans Discord.
 - **VoiceChannelSearch** ([`d289e7d`](https://github.com/Karmahghosting/midnightcord/commit/d289e7d5957b30cecb0aa510ffbb168881e5d46e)) — Recherche facultative dans les salons visibles des serveurs récents, avec contrôle des droits à la recherche et au clic. Les effectifs restent limités au serveur actif. Le résultat ouvre le salon sans rejoindre l’appel.
 - **VoiceJoinMessages** ([`4a550a3`](https://github.com/Karmahghosting/midnightcord/commit/4a550a3aae6aff345c39978e407e74aa54e54c80)) — Une arrivée ou un départ peut apparaître comme message local dans le MP ouvert. Les autres conversations utilisent la bannière. Aucun message envoyé.
 - **WaitForSlot** ([`8c1b44d`](https://github.com/Karmahghosting/midnightcord/commit/8c1b44daff0df0506b66f32615e1cd401ece904d)) — Annulation dans le menu du salon. L’alerte expire après 15 secondes et revérifie l’accès au clic. L’entrée automatique, le son et l’interception du clic vocal restent indisponibles.

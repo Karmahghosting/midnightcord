@@ -46,9 +46,15 @@ function privateVoice(user, where = dm, extra = {}) {
 }
 
 function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad, pick = 1, busy = false, speechStatus = "spoken",
+    destinationLookup, pickPreview,
     denyNative = false, privateChannel, legacyLibrary = false, preferences } = {}) {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE channels(k TEXT PRIMARY KEY, v TEXT);");
+    db.exec("CREATE TABLE members(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE guilds(k TEXT PRIMARY KEY, v TEXT);");
+    db.prepare("INSERT INTO guilds VALUES (?, ?)").run(guild.padStart(20, "0"), JSON.stringify({
+        properties: { id: guild, owner_id: other }, roles: [{ id: guild, permissions: "1024" }]
+    }));
+    db.prepare("INSERT INTO members VALUES (?, ?)").run(key(guild, acct), JSON.stringify({ user_id: acct, guild_id: guild, roles: [] }));
     db.prepare("INSERT INTO meta VALUES ('me', ?)").run(JSON.stringify({ id: dbOwner }));
     for (const id of [channel, anotherRoom]) {
         db.prepare("INSERT INTO channels VALUES (?, ?)").run(key(guild, id), JSON.stringify({
@@ -128,12 +134,14 @@ function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad,
             async sql(query, ...args) {
                 reads.push(args);
                 if (lookup) await lookup.promise;
+                if (destinationLookup && args.length === 6) await destinationLookup.promise;
                 return db.prepare(query).all(...args);
             }
         },
         ui: {
             currentPlace: () => ({ ...place, currentUserId: account }),
             choose: async options => {
+                if (options.title === schema.vcNarratorPreview.title) return pickPreview?.(options) ?? -1;
                 assert.equal(options.options[1], "Microsoft Hortense");
                 return pick;
             },
@@ -162,6 +170,11 @@ function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad,
         call(rows, ok = true) { events.callCreate({ channel_id: dm, voice_states: rows }, ok); },
         select(channelId, guildId = null) { place = { channelId, guildId }; },
         changePrivate(changes) { writePrivate.run(key("0", dm), JSON.stringify({ ...privateDocument, ...changes })); },
+        destination(changes = {}) {
+            writePrivate.run(key(guild, anotherRoom), JSON.stringify({
+                id: anotherRoom, guild_id: guild, type: 2, name: "Bibliothèque", permission_overwrites: [], ...changes
+            }));
+        },
         set(name, value) { settings[name] = value; schema[name].onChange(); },
         switchTo(id) { account = id; changeAccount(id); },
         stop() { unload(); db.close(); }
@@ -343,6 +356,82 @@ test("does not mistake the initial peer names in a native voice batch for arriva
     await flush();
     assert.match(f.speaks().at(-1).text, /Chloé a quitté/u);
     f.stop();
+});
+
+test("a custom move phrase uses only an accessible destination and never the room just left", async () => {
+    for (const [changes, name] of [
+        [{}, "Bibliothèque"],
+        [{ type: 13 }, "Bibliothèque"],
+        [{ permission_overwrites: [{ id: acct, type: 1, allow: "0", deny: "1024" }] }, "un autre salon"],
+        [{ permission_overwrites: null }, "un autre salon"],
+        [{ redacted: true }, "un autre salon"],
+        [{ hidden: true }, "un autre salon"],
+        [{ guild_id: other }, "un autre salon"],
+        [{ type: 0 }, "un autre salon"],
+        [{ name: "https://example.test/secret" }, "un autre salon"]
+    ]) {
+        const f = fixture();
+        f.destination(changes);
+        f.set("vcNarratorEnabled", true);
+        f.set("moveMessage", "{{USER}} passe dans {{CHANNEL}}");
+        f.ready();
+        f.batch([voice(acct), voice(peer)]);
+        await flush();
+        f.voice(voice(peer, anotherRoom, { session_id: "stale" }));
+        await flush();
+        assert.equal(f.reads.length, 1);
+        f.voice(voice(peer, anotherRoom));
+        await flush();
+        assert.deepEqual(f.speaks().map(({ text }) => text), ["Tu as rejoint l’appel", "Chloé passe dans " + name]);
+        assert.deepEqual(f.reads.at(-1), [acct, key(guild, anotherRoom), anotherRoom, guild, guild.padStart(20, "0"), key(guild, acct)]);
+        f.stop();
+    }
+});
+
+test("own nickname follows the verified guild member and latin-only names have a neutral fallback", async () => {
+    const f = fixture();
+    f.set("vcNarratorEnabled", true);
+    f.set("vcNarratorSayOwnName", true);
+    f.set("vcNarratorLatinOnly", true);
+    f.set("joinMessage", "{{NICKNAME}} arrive");
+    f.set("muteMessage", "{{NICKNAME}} a coupé son micro");
+    f.ready();
+    f.voice(voice(acct, channel, { member: { user: { id: acct, username: "Alex" }, nick: "Lex" } }));
+    await flush();
+    f.voice(voice(acct, channel, { self_mute: true }));
+    f.voice(voice(peer, channel, { member: { user: { id: peer, username: "Chloé" }, nick: "月" } }));
+    await flush();
+    assert.deepEqual(f.speaks().map(({ text }) => text), ["Lex arrive", "Lex a coupé son micro", "Quelqu’un arrive"]);
+    f.stop();
+});
+
+test("pending destination speech is revoked on leave, account or template change and rechecks access if busy", async () => {
+    for (const reason of ["leave", "account", "template", "busy"]) {
+        const destinationLookup = deferred();
+        let attempts = 0;
+        const f = fixture({ destinationLookup, speechStatus: () => ++attempts === 2 ? "busy" : "spoken" });
+        f.destination();
+        f.set("vcNarratorEnabled", true);
+        f.set("moveMessage", "{{USER}} passe dans {{CHANNEL}}");
+        f.ready();
+        f.batch([voice(acct), voice(peer)]);
+        await flush();
+        f.voice(voice(peer, anotherRoom));
+        await flush();
+        assert.equal(f.reads.length, 2);
+        if (reason === "leave") f.voice(voice(acct, null));
+        if (reason === "account") f.switchTo(other);
+        if (reason === "template") f.set("moveMessage", "");
+        destinationLookup.finish();
+        await flush();
+        if (reason === "busy") {
+            f.destination({ hidden: true });
+            f.waiting[0].finish();
+            await flush();
+            assert.equal(f.speaks().at(-1).text, "Chloé passe dans un autre salon");
+        } else assert.equal(f.speaks().length, 1);
+        f.stop();
+    }
 });
 
 test("stage narration is opt-in and follows speaker transitions, ignoring the audience and stale departures", async () => {
@@ -545,6 +634,41 @@ test("voice choice and test playback are explicit native settings actions", asyn
     await flush();
     assert.equal(f.speaks().at(-1).voice, "abcdef0123456789");
     f.stop();
+});
+
+test("previews all seven templates with fictional names without enabling live narration or touching the cache", async () => {
+    let selected = 0;
+    const choices = [];
+    const f = fixture({ pickPreview: ({ options }) => { choices.push(options); return selected; } });
+    const events = ["join", "leave", "move", "mute", "unmute", "deafen", "undeafen"];
+    for (const [index, kind] of events.entries()) {
+        selected = index;
+        f.set(kind + "Message", kind + " {{USER}} {{DISPLAY_NAME}} {{NICKNAME}} {{CHANNEL}}");
+        f.schema.vcNarratorPreview.onPress();
+        await flush();
+    }
+    assert.equal(choices.length, 7);
+    assert.deepEqual(choices[0], ["Arrivées", "Départs", "Déplacements", "Couper mon micro", "Rétablir mon micro", "Couper mon son", "Rétablir mon son"]);
+    assert.deepEqual(f.speaks().map(({ text }) => text), events.map(kind => kind + " alex Alex Martin Lex Général"));
+    assert.equal(f.settings.vcNarratorEnabled, false);
+    assert.deepEqual(f.reads, []);
+    f.stop();
+});
+
+test("cancelled, silent, unsafe or stale template previews never load a voice", async () => {
+    for (const reason of ["cancel", "empty", "unsafe", "account", "unload"]) {
+        const pick = deferred();
+        const f = fixture({ pickPreview: () => pick.promise });
+        if (reason === "empty") f.set("joinMessage", "");
+        if (reason === "unsafe") f.set("joinMessage", "https://example.test/private");
+        f.schema.vcNarratorPreview.onPress();
+        if (reason === "account") { f.switchTo(other); f.switchTo(acct); }
+        if (reason === "unload") f.stop();
+        pick.finish(reason === "cancel" ? -1 : 0);
+        await flush();
+        assert.deepEqual(f.calls, [], reason);
+        if (reason !== "unload") f.stop();
+    }
 });
 
 test("an older voice library lists supported voices but cannot bypass ticketed audio", async () => {

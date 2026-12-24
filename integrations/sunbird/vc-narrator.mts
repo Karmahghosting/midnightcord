@@ -5,7 +5,10 @@
 
 import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
 import { sunbirdAccountLocation } from "./command-account.mts";
-import { logCacheDocument, logCacheKey, logScopeArgs, verifiedPrivateLogChannel } from "./message-log-cache-scope.mts";
+import { logCacheDocument, logCacheKey, logScopeArgs, verifiedPrivateLogChannel, verifiedVoiceOrStageLogChannel } from "./message-log-cache-scope.mts";
+import {
+    cachePermissionChannel, cachePermissionSources, cachedChannelPermissionFields, effectiveCachedPermissions, type CachedChannelPermissions
+} from "./message-logger-library-cache.mts";
 import { isPortableNarratorStateCooldownMs } from "./portable-settings.mjs";
 
 type Name = { username: string; display: string; nickname: string; };
@@ -41,7 +44,8 @@ type Room = {
     // Drop an initial roster if newer updates arrive before its cache check.
     pendingRoster?: Voice[];
 };
-type Job = { account: string; room?: Room; stateNotice?: StateNotice; text: string; };
+type Destination = { channel: string; render(name: string): string; };
+type Job = { account: string; room?: Room; stateNotice?: StateNotice; text: string; destination?: Destination; };
 type VoiceOption = { key: string; label: string; };
 type SpeechLease = { id: number; ticket: string; account: string; mode: "call" | "preview"; };
 type PrivateCall = { kind: 1 | 3; title: string; recipients: Map<string, Name>; };
@@ -70,6 +74,12 @@ interface Host {
 
 const title = "Narrateur vocal";
 const maxPrivateRecipients = 32;
+const viewChannel = 1n << 10n;
+const destinationSql = verifiedVoiceOrStageLogChannel + cachePermissionSources + `
+SELECT ${cachedChannelPermissionFields},
+    CASE WHEN JSON_TYPE(channel.doc, '$.name') = 'text' AND LENGTH(JSON_EXTRACT(channel.doc, '$.name')) BETWEEN 1 AND 100
+        THEN JSON_EXTRACT(channel.doc, '$.name') END AS name
+${cachePermissionChannel} LIMIT 1`;
 export const vcNarratorRoomSql = `
 WITH owner AS (
     SELECT ${logCacheDocument} AS doc FROM meta WHERE k = 'me'
@@ -247,7 +257,10 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
 
     const actions = {
         vcNarratorVoice: { type: "button", title: "Choisir une voix Windows", onPress: () => { void pickVoice(); } },
-        vcNarratorSample: { type: "button", title: "Écouter un exemple de narration", onPress: sample }
+        vcNarratorSample: { type: "button", title: "Écouter un exemple de narration", onPress: sample },
+        vcNarratorPreview: { type: "button", title: "Tester une annonce personnalisée",
+            description: "Utilise {{USER}}, {{DISPLAY_NAME}}, {{NICKNAME}} et {{CHANNEL}} dans les textes. Laisse un texte vide pour couper son annonce.",
+            onPress: () => { void previewPhrase(); } }
     } as const;
     const fields: Record<string, Setting> = {
         vcNarratorEnabled: {
@@ -374,6 +387,23 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
         return speechLease = { id, ticket, account: job.account, mode };
     }
 
+    async function destinationText(job: Job, destination: Destination) {
+        const guildId = job.room?.guild;
+        if (!guildId) return job.text;
+        const scope = { accountId: job.account, guildId, channelId: destination.channel };
+        const args = logScopeArgs(scope);
+        if (!args) return job.text;
+        try {
+            const rows = await sql(destinationSql, ...args, guildId.padStart(20, "0"), logCacheKey(guildId, job.account));
+            const row = rows.length === 1 ? rows[0] : undefined;
+            if (!row) return job.text;
+            const access = effectiveCachedPermissions(scope, row as CachedChannelPermissions);
+            const name = words(row.name, 64, settings.vcNarratorLatinOnly === true);
+            if (name && access !== undefined && (access & viewChannel) !== 0n) return destination.render(name);
+        } catch { }
+        return job.text;
+    }
+
     async function pump(local: typeof queue) {
         try {
             while (queue === local && local.jobs.length) {
@@ -385,11 +415,12 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
                 const rate = Math.round(Math.log2(speed) * 3);
                 const id = await getLibrary();
                 if (queue !== local || !current(job)) continue;
-                const argument = JSON.stringify({ text: job.text, voice: voiceFor(job.account), rate, volume });
                 let refreshed = false;
                 for (let attempt = 0; attempt < 20 && queue === local && current(job); attempt++) {
                     if (job.room?.privateCall && !await verifyPrivateSpeech(job.room)) break;
-                    if (queue !== local || !current(job)) break;
+                    const text = job.destination ? await destinationText(job, job.destination) : job.text;
+                    if (!text || queue !== local || !current(job)) break;
+                    const argument = JSON.stringify({ text, voice: voiceFor(job.account), rate, volume });
                     const lease = claimSpeech(id, job);
                     if (!lease) { local.jobs.length = 0; break; }
                     const status = call(id, "midnightcord_narrator_speak_owned", lease.ticket + "\n" + argument);
@@ -427,26 +458,39 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
         void pump(queue);
     }
 
-    function announce(scope: Room, event: PhraseKind, name: Name | undefined, self = false) {
-        if (room !== scope || !scope.verified) return;
+    function renderPhrase(event: PhraseKind, name: Name | undefined, channel: string, self = false, stage = false) {
         const template = settings[event + "Message"];
-        if (typeof template !== "string" || !template.trim()) return;
+        if (typeof template !== "string" || !template.trim()) return "";
         const lat = settings.vcNarratorLatinOnly === true;
         const sayName = !self || settings.vcNarratorSayOwnName === true;
-        if (sayName && !name) return;
+        if (sayName && !name) return "";
+        const spoken = (value?: string) => sayName ? words(value, 40, lat) || "Quelqu’un" : "";
         const tokens = {
-            USER: sayName ? words(name?.username, 40, lat) : "",
-            DISPLAY_NAME: sayName ? words(name?.display, 40, lat) : "",
-            NICKNAME: sayName ? words(name?.nickname, 40, lat) : "",
-            CHANNEL: words(scope.title, 64, lat) || (scope.guild === null ? "appel privé" : "salon vocal")
+            USER: spoken(name?.username),
+            DISPLAY_NAME: spoken(name?.display),
+            NICKNAME: spoken(name?.nickname),
+            CHANNEL: channel
         };
         const fallback = self && !sayName && template === examples[event][1]
             ? (event === "join" ? "Tu as rejoint l’appel" : event === "move" ? "Tu as changé de salon" : undefined) : undefined;
-        const phrase = scope.stage && template === examples[event][1]
+        const phrase = stage && template === examples[event][1]
             ? (fallback ?? template).replace("l’appel", "la scène") : fallback ?? template;
-        const sentence = words(phrase.replace(/\{\{(USER|DISPLAY_NAME|NICKNAME|CHANNEL)\}\}/g,
+        return words(phrase.replace(/\{\{(USER|DISPLAY_NAME|NICKNAME|CHANNEL)\}\}/g,
             (_match, field: keyof typeof tokens) => tokens[field]), 180);
-        if (sentence) enqueue({ account: scope.account, room: scope, text: sentence });
+    }
+
+    function announce(scope: Room, event: PhraseKind, name: Name | undefined, self = false, movedTo?: string) {
+        if (room !== scope || !scope.verified) return;
+        const speaker = self && scope.guild ? scope.self.name ?? name : name;
+        const render = (channel: string) => renderPhrase(event, speaker, channel, self, scope.stage);
+        // A peer's destination is outside this call. Never announce its name without VIEW_CHANNEL.
+        const channel = movedTo ? "un autre salon" : words(scope.title, 64, settings.vcNarratorLatinOnly === true)
+            || (scope.guild === null ? "appel privé" : "salon vocal");
+        const text = render(channel);
+        if (!text) return;
+        const destination = movedTo && typeof settings.moveMessage === "string" && settings.moveMessage.includes("{{CHANNEL}}")
+            ? { channel: movedTo, render } : undefined;
+        enqueue({ account: scope.account, room: scope, text, destination });
     }
 
     function stateChanged(before: Voice, next: Voice, field: StateField) {
@@ -458,7 +502,7 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
         const value = next[field];
         if (room !== scope || !scope.verified || !session || before.session !== session
             || typeof value !== "boolean" || !stateChanged(before, next, field)) return;
-        const name = self ? ready?.name : next.name;
+        const name = self ? (scope.guild ? next.name : undefined) ?? ready?.name : next.name;
         const includeName = !self || settings.vcNarratorSayOwnName === true;
         const speaker = words(name?.nickname, 40, settings.vcNarratorLatinOnly === true);
         if (includeName && !speaker) return;
@@ -577,13 +621,13 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
         const same = room?.account === owner && room.channel === row.channel && room.guild === row.guild;
         if (same && room) {
             const before = room.self;
-            room.self = row;
+            room.self = { ...row, name: row.name ?? before.name };
             if (initial) {
                 if (room.verified) seedPrivateRoster(room, initial);
                 else room.pendingRoster = initial;
             } else {
                 soundForSelf(room, before, row);
-                if (settings.announceSelfStream === true) announceState(room, before, row, "stream", true);
+                if (settings.announceSelfStream === true) announceState(room, before, room.self, "stream", true);
             }
             return;
         }
@@ -631,11 +675,12 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
                     announceState(scope, before, next, "effectiveMute", false);
                 }
             }
-        } else if (before && (!call || row.session === before.session)) {
+        } else if (before && (!before.session || row.session === before.session)) {
             scope.peers.delete(row.user);
             scope.lastStateNotices.delete(row.user);
             call?.departed.add(row.user);
-            if (!call || !initial) announce(scope, !call && row.channel ? "move" : "leave", privateName ?? row.name ?? before.name);
+            if (!call && row.channel) announce(scope, "move", row.name ?? before.name, false, row.channel);
+            else if (!initial) announce(scope, "leave", privateName ?? row.name ?? before.name);
         }
     }
 
@@ -716,6 +761,26 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
             }
         } catch {
             if (currentPicker()) notice("Impossible de lire les voix Windows.");
+        } finally {
+            if (chooser === ticket) chooser = undefined;
+        }
+    }
+
+    async function previewPhrase() {
+        const owner = account();
+        if (!owner || chooser) return;
+        const ticket = chooser = {};
+        const events = Object.keys(examples) as PhraseKind[];
+        try {
+            const index = await choose({ title: actions.vcNarratorPreview.title, options: events.map(event => examples[event][0]) });
+            if (chooser !== ticket || account() !== owner || !Number.isInteger(index) || !events[index]) return;
+            // Preview the actual template with fictional names, even outside a call or before READY.
+            const text = renderPhrase(events[index], { username: "alex", display: "Alex Martin", nickname: "Lex" }, "Général");
+            if (!text) return notice("Cette annonce est vide ou ne peut pas être lue.");
+            loadUnavailable = false;
+            enqueue({ account: owner, text });
+        } catch {
+            if (chooser === ticket && account() === owner) notice("Impossible de choisir une annonce.");
         } finally {
             if (chooser === ticket) chooser = undefined;
         }
