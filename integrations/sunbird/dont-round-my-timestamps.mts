@@ -6,6 +6,7 @@
 
 import { isSnowflake } from "./portable-settings.mjs";
 import { nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
+import { visibleExpressionSegments } from "./visible-expression-markup.mts";
 
 type Row = {
     id?: string; channel_id?: string; content?: string; flags?: number; type?: number;
@@ -78,13 +79,14 @@ export function registerDontRoundMyTimestamps(host: Host, defaults: { enabled?: 
                 || (message.flags != null && (!Number.isInteger(message.flags) || message.flags < 0
                     || message.flags > 0xffffffff || (message.flags & nonVisibleLogMessageFlags) !== 0))) return null;
             const text = message.content;
-            if (typeof text !== "string" || text.length > 4000 || !text.includes(":R>")
-                || text.includes("||") || text.includes("\u0060")) return null;
+            if (typeof text !== "string" || text.length > 4000 || !text.includes(":R>")) return null;
             const tags = new Set<number>();
-            for (const match of text.matchAll(/(?<!\\)<t:(\d{1,12}):R>/g)) {
-                const time = Number(match[1]) * 1000;
-                if (time <= 253402300799000) tags.add(time);
-                if (tags.size === 3) break;
+            visible: for (const segment of visibleExpressionSegments(text)) {
+                for (const match of segment.matchAll(/<t:(\d{1,12}):R>/g)) {
+                    const time = Number(match[1]) * 1000;
+                    if (time <= 253402300799000) tags.add(time);
+                    if (tags.size === 3) break visible;
+                }
             }
             if (!tags.size) return null;
             const at = now();

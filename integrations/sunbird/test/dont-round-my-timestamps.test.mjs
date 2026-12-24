@@ -60,6 +60,17 @@ test("does not expose hidden, mismatched, escaped or non-relative content", () =
     assert.equal(timers.length, 0);
 });
 
+test("keeps visible relative timestamps alongside code, links and spoilers", () => {
+    const { render } = fixture();
+    const visible = tag(now - 3600_000);
+    const hidden = tag(now + 3600_000);
+    for (const skip of ["||" + hidden + "||", "\u0060" + hidden + "\u0060", "https://example.org/" + hidden, "\\" + hidden]) {
+        assert.equal(render(skip + " " + visible), "Il y a 1 heure");
+    }
+    assert.equal(render(visible + " ||" + hidden), "Il y a 1 heure");
+    assert.equal(render("[lien](https://example.org/" + hidden + ")"), undefined);
+});
+
 test("only three unique tags are shown and one timer is shared until the next render", async () => {
     const f = fixture(false);
     assert.equal(f.render(tag(now)), undefined);
