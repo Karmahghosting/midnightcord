@@ -3,11 +3,11 @@
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::rewrite_handler::Verdict;
-use policy::{Message, Relationships, Rules, State, Ticket, snowflake};
+use policy::{Decision, Message, Relationships, Rules, State, Ticket, snowflake};
 use sunbird::plugin::{
     discord::{Interceptor, Method, Request, Response, Route},
     discord_write::intercept_responses,
-    entities::Body,
+    entities::{Body, MessageFlags},
     gateway::{Filter, Payload, Subscription, subscribe},
     host::{current_user, defer, foreground_user, sleep},
     json::{Kind, Value},
@@ -21,6 +21,12 @@ use sunbird_sdk::{Api, Event};
 struct Options {
     #[setting(key = "alsoHideIgnoredUsers", title = "Masquer aussi les utilisateurs ignorés", default = true)]
     ignored: bool,
+    #[setting(
+        key = "disableNotifications", title = "Rendre silencieux les messages filtrés laissés visibles",
+        description = "Applique le mode silencieux local aux nouveaux messages conservés par les exceptions. Sans effet sur les notifications envoyées séparément.",
+        default = false
+    )]
+    disable_notifications: bool,
     #[setting(key = "allowAutoModMessages", title = "Conserver les messages AutoMod", default = true)]
     allow_automod: bool,
     #[setting(
@@ -59,6 +65,7 @@ thread_local! {
 fn configure(options: Options) {
     let rules = policy::exceptions(&options.exceptions).map(|exceptions| Rules {
         ignored: options.ignored,
+        disable_notifications: options.disable_notifications,
         allow_automod: options.allow_automod,
         replies: options.replies,
         hide_by_default: options.hide_by_default,
@@ -166,10 +173,10 @@ fn describe(message: &Value, channel: u64) -> Option<Message> {
     })
 }
 
-fn hidden(owner: u64, message: &Value, channel: u64) -> bool {
-    let Some(message) = describe(message, channel) else { return false };
-    RULES.with_borrow(|rules| rules.as_ref().is_some_and(|rules| {
-        STATE.with_borrow(|state| state.hide(owner, rules, message))
+fn decision(owner: u64, message: &Value, channel: u64) -> Decision {
+    let Some(message) = describe(message, channel) else { return Decision::Show };
+    RULES.with_borrow(|rules| rules.as_ref().map_or(Decision::Show, |rules| {
+        STATE.with_borrow(|state| state.decision(owner, rules, message))
     }))
 }
 
@@ -274,10 +281,17 @@ impl Plugin for MidnightcordNoBlockedMessages {
     }
 
     fn rewrite(tag: u32, payload: &Payload) -> Verdict {
-        if tag == MESSAGE && let Some(owner) = active() && let Some(channel) = payload.channel()
-            && hidden(owner, &payload.json(), channel) && account() == Some(owner)
-        {
-            return Verdict::Drop;
+        if tag == MESSAGE && let Some(owner) = active() && let Some(channel) = payload.channel() {
+            let json = payload.json();
+            let action = decision(owner, &json, channel);
+            if account() != Some(owner) { return Verdict::Keep; }
+            if action == Decision::Hide { return Verdict::Drop; }
+            if action == Decision::Quiet && payload.event() == Event::MessageCreate.name()
+                && json.get("flags").is_none_or(|v| v.kind() == Kind::Number && v.unsigned().is_some())
+                && let Some(message) = payload.message()
+            {
+                let _ = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS);
+            }
         }
         Verdict::Keep
     }
@@ -291,7 +305,7 @@ impl Plugin for MidnightcordNoBlockedMessages {
         let list = body.json()?;
         if list.kind() == Kind::Array {
             for message in list.items().into_iter().take(100) {
-                if hidden(owner, &message, channel) && account() == Some(owner) {
+                if decision(owner, &message, channel) == Decision::Hide && account() == Some(owner) {
                     placeholder(&message);
                 }
             }

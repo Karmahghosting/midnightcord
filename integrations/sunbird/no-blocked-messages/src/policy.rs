@@ -6,6 +6,9 @@ pub const BLOCKED: u8 = 1;
 pub const IGNORED: u8 = 2;
 pub type Relationships = BTreeMap<u64, u8>;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Decision { Show, Quiet, Hide }
+
 pub fn snowflake(text: &str) -> Option<u64> {
     if !(17..=20).contains(&text.len()) || text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -101,19 +104,33 @@ impl State {
         self.owner == Some(owner) && !self.ids.is_empty()
     }
 
-    pub fn hide(&self, owner: u64, rules: &Rules, message: Message) -> bool {
+    pub fn decision(&self, owner: u64, rules: &Rules, message: Message) -> Decision {
         if !self.active(owner) || message.author == owner || message.author == 0
             || (message.kind == 24 && rules.allow_automod)
         {
-            return false;
+            return Decision::Show;
         }
-        let hidden = |id: u64| {
-            let Some(flags) = self.ids.get(&id) else { return false };
+        let classify = |id: u64| {
+            let Some(flags) = self.ids.get(&id) else { return Decision::Show };
             let suppressed = flags & BLOCKED != 0 || (rules.ignored && flags & IGNORED != 0);
-            suppressed && (rules.hide_by_default != rules.exceptions.contains(&id))
+            if !suppressed { Decision::Show }
+            else if rules.hide_by_default != rules.exceptions.contains(&id) { Decision::Hide }
+            else if rules.disable_notifications { Decision::Quiet }
+            else { Decision::Show }
         };
-        hidden(message.author) || message.interaction.is_some_and(hidden)
-            || ((rules.replies || message.bot) && message.reply_to.is_some_and(hidden))
+        // A thread starter (type 21) is attributed to the creator of the
+        // thread even when the opening message was written by someone else.
+        if message.kind == 21 && let Some(original) = message.reply_to {
+            return classify(original);
+        }
+        let reply = message.reply_to.filter(|_| rules.replies || message.bot);
+        [Some(message.author), message.interaction, reply].into_iter().flatten()
+            .map(classify).max().unwrap_or(Decision::Show)
+    }
+
+    #[cfg(test)]
+    fn hide(&self, owner: u64, rules: &Rules, message: Message) -> bool {
+        self.decision(owner, rules, message) == Decision::Hide
     }
 }
 
@@ -128,6 +145,7 @@ pub fn restrict(ids: &mut Relationships, id: u64, allowed: u8) {
 
 pub struct Rules {
     pub ignored: bool,
+    pub disable_notifications: bool,
     pub allow_automod: bool,
     pub replies: bool,
     pub hide_by_default: bool,
@@ -164,10 +182,37 @@ mod tests {
         let ticket = state.reset(Some(OWNER)).unwrap();
         state.complete(ticket, Some(OWNER), Relationships::from([(BLOCK, BLOCKED), (IGNORE, IGNORED)]));
         let rules = Rules {
-            ignored: true, allow_automod: true, replies: false, hide_by_default: true,
+            ignored: true, disable_notifications: false, allow_automod: true, replies: false, hide_by_default: true,
             exceptions: BTreeSet::new(),
         };
         (state, rules, Message { author: BLOCK, ..Message::default() })
+    }
+
+    #[test]
+    fn notifications_can_be_silenced_for_visible_exceptions_and_never_unhide_other_matches() {
+        let (state, mut rules, message) = setup();
+        rules.exceptions.insert(BLOCK);
+        assert_eq!(state.decision(OWNER, &rules, message), Decision::Show);
+        rules.disable_notifications = true;
+        assert_eq!(state.decision(OWNER, &rules, message), Decision::Quiet);
+        assert_eq!(state.decision(OTHER, &rules, message), Decision::Show);
+        assert_eq!(state.decision(OWNER, &rules, Message { author: OTHER, ..message }), Decision::Show);
+        let mixed = Message { interaction: Some(IGNORE), ..message };
+        assert_eq!(state.decision(OWNER, &rules, mixed), Decision::Hide);
+        rules.ignored = false;
+        assert_eq!(state.decision(OWNER, &rules, mixed), Decision::Quiet);
+        rules.hide_by_default = false;
+        assert_eq!(state.decision(OWNER, &rules, mixed), Decision::Hide);
+    }
+
+    #[test]
+    fn thread_starters_follow_the_original_post_when_verified() {
+        let (state, rules, message) = setup();
+        let starter = Message { kind: 21, reply_to: Some(OTHER), ..message };
+        assert!(!state.hide(OWNER, &rules, starter));
+        assert!(state.hide(OWNER, &rules, Message { author: OTHER, reply_to: Some(BLOCK), ..starter }));
+        assert!(state.hide(OWNER, &rules, Message { reply_to: None, ..starter }));
+        assert!(!state.hide(OWNER, &rules, Message { author: OWNER, reply_to: Some(BLOCK), ..starter }));
     }
 
     #[test]
