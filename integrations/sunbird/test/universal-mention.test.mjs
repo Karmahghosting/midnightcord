@@ -18,7 +18,7 @@ const eve = "400000000000000003";
 const pad = id => id.padStart(20, "0");
 const key = (left, right) => pad(left) + ":" + pad(right);
 
-function fixture(t, defaults = { enabled: true }, missing) {
+function fixture(t, defaults = { enabled: true }, missing, anchored = false) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     for (const table of ["meta", "users", "members", "guilds", "channels"])
@@ -55,6 +55,7 @@ function fixture(t, defaults = { enabled: true }, missing) {
     const controls = {};
     let hooks, onSwitch, onUnload;
     const host = {
+        async sleep(ms) { assert.equal(ms, 220); await controls.debounce?.(); },
         settings: { define(schema) {
             hooks = schema;
             for (const [k, descriptor] of Object.entries(schema)) settings[k] = descriptor.default;
@@ -68,6 +69,17 @@ function fixture(t, defaults = { enabled: true }, missing) {
             return rows;
         } },
         ui: {
+            supportsComposerPanelAnchor: anchored,
+            showFloatingPanel(spec) {
+                if (controls.noAnchor) throw new Error("not anchored");
+                const panel = {
+                    ...spec, revoked: false,
+                    update(next) { this.sections = next.sections; return !this.revoked; },
+                    close() { this.revoked = true; }
+                };
+                pages.push(panel);
+                return panel;
+            },
             supportsRevocablePageOnClose: true, supportsRevocablePageInput: true,
             currentPlace: () => ({ ...place }),
             addComposerButton(options) {
@@ -98,6 +110,7 @@ function fixture(t, defaults = { enabled: true }, missing) {
     const labels = () => results().map(button => button.label);
     return {
         module, place, pages, buttons, reads, drafts, notices, hooks, controls, launch, search, results, labels,
+        type: value => pages.at(-1).sections[0].onInput(value),
         owner, server, member, profile, conversation, target,
         change(k, value) { settings[k] = value; hooks[k].onChange(); },
         switchTo(id) { onSwitch(id); },
@@ -127,6 +140,61 @@ test("the native composer search is opt-in and does not read the cache until a s
     assert.equal(f.pages.length, 1);
     f.unload();
     assert.ok(f.buttons[1].removed);
+});
+
+test("the composer panel debounces live suggestions, revokes old actions and inserts the chosen result once", async t => {
+    const f = fixture(t, { enabled: true, globalMention: true }, undefined, true);
+    f.launch();
+    assert.equal(f.pages[0].anchor, "composer");
+    const waiting = Promise.withResolvers();
+    f.controls.debounce = () => waiting.promise;
+    const typing = [f.type("a"), f.type("al"), f.type("@alice")];
+    assert.equal(f.reads.length, 0);
+    waiting.resolve();
+    await Promise.all(typing);
+    assert.equal(f.reads.length, 1);
+    assert.deepEqual(f.labels(), ["Alice · @test_alice · " + alice]);
+    const stale = f.results()[0];
+    await f.type("bob");
+    await stale.onPress();
+    assert.equal(f.drafts.length, 0);
+    assert.deepEqual(f.labels(), ["@test_bob · " + bob]);
+    const action = f.results()[0];
+    await Promise.all([action.onPress(), action.onPress()]);
+    assert.deepEqual(f.drafts, [{ accountId: account, channelId: channel, text: "<@" + bob + "> " }]);
+    assert.equal(f.pages.length, 1);
+});
+
+test("new input, closing the panel or switching accounts cancels pending autocomplete", async t => {
+    for (const reason of ["invalid", "empty", "account", "close", "disable", "unload", "channel"]) {
+        const f = fixture(t, { enabled: true }, undefined, true);
+        f.launch();
+        const waiting = Promise.withResolvers();
+        const started = Promise.withResolvers();
+        f.controls.hold = () => { started.resolve(); return waiting.promise; };
+        const pending = f.type("alice");
+        await started.promise;
+        if (reason === "invalid") await f.type("x".repeat(65));
+        if (reason === "empty") await f.type("@");
+        if (reason === "close") f.pages[0].onClose();
+        if (reason === "account") f.switchTo(other);
+        if (reason === "channel") f.place.channelId = dm;
+        if (reason === "disable") f.change("universalMentionEnabled", false);
+        if (reason === "unload") f.unload();
+        waiting.resolve();
+        await pending;
+        assert.deepEqual(f.labels(), [], reason);
+        assert.equal(f.reads.length, 1);
+        assert.equal(f.drafts.length, 0);
+    }
+});
+
+test("a missing live anchor falls back to the existing native page", async t => {
+    const f = fixture(t, { enabled: true }, undefined, true);
+    f.controls.noAnchor = true;
+    f.launch();
+    await f.search("alice");
+    assert.deepEqual(f.labels(), ["Alice · @test_alice · " + alice]);
 });
 
 test("only verified members of the selected guild are listed by default, then the chosen ID is inserted once", async t => {

@@ -16,17 +16,22 @@ type Mode = "guild" | "global" | "dm";
 type Contact = { id: string; label: string; };
 type Mount = { remove?: () => void; };
 type Row = { kind: unknown; id: unknown; username?: unknown; display?: unknown; bounded?: unknown; };
-type Section = { type: "text"; text: string; }
-    | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; }
+type ResultSection = { type: "text"; text: string; }
     | { type: "buttons"; buttons: { label: string; onPress(): void; }[]; };
+type Section = ResultSection | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
+type PanelContent = { sections: (ResultSection | { type: "field"; title: string; value: string; onInput(text: string): void; })[]; };
+type Panel = { update(content: PanelContent): boolean; close(): void; };
 type View = { scope: MessageLogPlace; mode: Mode; page?: { revoke(): void; }; busy: boolean; };
 
 interface Host {
     settings: { define(schema: Record<Key, Switch>): Readonly<Record<Key, boolean>>; };
     stores?: MessageLogStores;
+    sleep?(ms: number): Promise<void>;
     ui: {
         supportsRevocablePageInput?: boolean;
         supportsRevocablePageOnClose?: boolean;
+        supportsComposerPanelAnchor?: boolean;
+        showFloatingPanel?(options: PanelContent & { anchor: "composer"; width: number; maxHeight: number; onClose(): void; }): Panel;
         currentPlace?(): Place;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): { revoke(): void; };
         addComposerButton?(options: { label: string; icon: string; backpackId: string; backpackLabel: string; onPress(place?: Place): void; }): () => void;
@@ -42,6 +47,7 @@ const icon = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path 
 const unavailable = "Impossible de vérifier les contacts de ce compte.";
 const maxQuery = 64;
 const maxResults = 8;
+const locations = { dm: "Messages privés individuels", guild: "Membres de ce serveur", global: "Mes serveurs et messages privés individuels" };
 const maxMembers = 4096;
 const maxDms = 1024;
 const zeroes = "00000000000000000000";
@@ -242,10 +248,16 @@ export function registerUniversalMention(host: Host, defaults: { enabled?: boole
         }
     }
 
-    async function search(ticket: View, value: string) {
-        if (!current(ticket) || ticket.busy || typeof value !== "string" || value.length > maxQuery
+    function searchTerm(value: string) {
+        if (typeof value !== "string" || value.length > maxQuery
             || /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u.test(value)) return;
-        const query = value.trim().replace(/^@/u, "").trim();
+        return value.trim().replace(/^@/u, "").trim();
+    }
+
+    async function search(ticket: View, value: string) {
+        if (!current(ticket) || ticket.busy) return;
+        const query = searchTerm(value);
+        if (query === undefined) return;
         if (!query) return notice("Saisis un nom ou un identifiant Discord.");
         ticket.busy = true;
         try {
@@ -256,23 +268,71 @@ export function registerUniversalMention(host: Host, defaults: { enabled?: boole
         }
     }
 
+    function suggestions(results: Awaited<ReturnType<typeof contacts>>, choose: (contact: Contact) => void) {
+        const rows: ResultSection[] = [];
+        if (results.entries.length) rows.push({
+            type: "buttons", buttons: results.entries.map(contact => ({ label: contact.label, onPress: () => choose(contact) }))
+        });
+        else rows.push({ type: "text", text: "Aucun contact trouvé dans le cache consulté." });
+        if (results.more) rows.push({ type: "text", text: "Précise ta recherche pour limiter les résultats." });
+        if (results.bounded) rows.push({ type: "text", text: "Recherche partielle dans le cache local." });
+        return rows;
+    }
+
+    function autocomplete(scope: MessageLogPlace) {
+        if (!ui.supportsComposerPanelAnchor || !ui.showFloatingPanel || !host.sleep) return present(scope, "");
+        const sleep = host.sleep.bind(host);
+        close();
+        const ticket: View = view = { scope, mode: mode(scope), busy: false };
+        let revision = 0;
+        let panel: Panel;
+        const content = (value: string, rows: ResultSection[]): PanelContent => ({
+            sections: [{ type: "field", title: "@ · " + locations[ticket.mode], value, onInput }, ...rows]
+        });
+        function update(value: string, rows: ResultSection[]) {
+            try { if (panel.update(content(value, rows))) return true; } catch { }
+            if (current(ticket)) close();
+            return false;
+        }
+        async function onInput(value: string) {
+            if (!current(ticket) || ticket.busy) return;
+            const requested = ++revision;
+            const fresh = () => requested === revision && current(ticket) && !ticket.busy;
+            const query = searchTerm(value);
+            if (!update(query === undefined ? "" : value, []) || !query) return;
+            try {
+                await sleep(220);
+                if (!fresh()) return;
+                const results = await contacts(cache, ticket, query);
+                if (fresh()) update(value, suggestions(results, contact => {
+                    if (fresh()) return select(ticket, contact);
+                }));
+            } catch {
+                if (fresh()) update(value, [{ type: "text", text: unavailable }]);
+            }
+        }
+        try {
+            panel = ui.showFloatingPanel({
+                ...content("", []), anchor: "composer", width: 410, maxHeight: 340,
+                onClose() { if (view === ticket && !inserting) close(); }
+            });
+            if (current(ticket)) ticket.page = { revoke: () => panel.close() };
+            else panel.close();
+        } catch {
+            // A Backpack action may not carry the original native composer anchor.
+            if (current(ticket)) present(scope, "");
+        }
+    }
+
     function present(scope: MessageLogPlace, query: string, results?: Awaited<ReturnType<typeof contacts>>) {
         close();
         const ticket: View = { scope, mode: mode(scope), busy: false };
         view = ticket;
-        const locations = { dm: "Messages privés individuels", guild: "Membres de ce serveur", global: "Mes serveurs et messages privés individuels" };
         const sections: Section[] = [
             { type: "text", text: locations[ticket.mode] + " · Choisis une personne pour insérer sa mention sans envoyer le message." },
             { type: "input", label: "Nom ou identifiant Discord", initial: query, maxLength: maxQuery, onSubmit: value => search(ticket, value) }
         ];
-        if (results) {
-            if (results.entries.length) sections.push({
-                type: "buttons", buttons: results.entries.map(contact => ({ label: contact.label, onPress: () => select(ticket, contact) }))
-            });
-            else sections.push({ type: "text", text: "Aucun contact trouvé dans le cache consulté." });
-            if (results.more) sections.push({ type: "text", text: "Précise ta recherche pour limiter les résultats." });
-            if (results.bounded) sections.push({ type: "text", text: "Recherche partielle dans le cache local." });
-        }
+        if (results) sections.push(...suggestions(results, contact => select(ticket, contact)));
         try {
             const page = open({ title, sections, onClose() { if (view === ticket && !inserting) close(); } });
             if (current(ticket)) ticket.page = page;
@@ -299,7 +359,7 @@ export function registerUniversalMention(host: Host, defaults: { enabled?: boole
                 onPress(context) {
                     if (button !== mounted || inserting) return;
                     const scope = foreground(context);
-                    if (scope) present(scope, "");
+                    if (scope) autocomplete(scope);
                 }
             });
         } catch { mounted = undefined; }
