@@ -5,12 +5,12 @@ Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midn
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Midnightcord | 69 | 14 | 55 | 138 |
-| Hérités | 102 | 53 | 123 | 278 |
-| Total | 171 | 67 | 178 | 416 |
+| Hérités | 102 | 52 | 124 | 278 |
+| Total | 171 | 66 | 179 | 416 |
 
 La jauge de [midnightcord.fr](https://midnightcord.fr/) mesure la part des plugins dont au moins une fonction a été portée. Elle additionne les colonnes « Partiels identifiés » et « À vérifier » et divise le résultat par le total. Pour chaque nouveau portage, déplacer le plugin dans sa ligne d’origine et actualiser la ligne Total au même commit. Le site relit ce tableau automatiquement.
 
-Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 178 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
+Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 179 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
 
 Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cfa6391270ecad36af3d3023c07d3eed67bad42) contient 81 composants WASM. Chacun a réussi un cycle d’activation, de désactivation et de réactivation dans le simulateur Windows de Sunbird. Plusieurs plugins utilisent le même composant. Le nombre de composants ne sert donc pas au calcul de la jauge.
 
@@ -21,6 +21,7 @@ Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnem
 - **[SilentMessageToggle](silent-message-toggle.mts)** — Le bouton se réinitialise dès qu’un changement de salon est détecté, même sans envoi. Trois modes de persistance et désactivation automatique testés. Sunbird lit le salon toutes les 150 ms pendant l’armement local. Un aller-retour plus rapide peut lui échapper.
 - **[CleanChannelName](clean-channel-name.mts)** — Noms simplifiés dans la liste native compatible, les favoris, les onglets et la recherche vocale. Après un renommage, attend la concordance du cache. Le nom stocké et le formulaire d’édition restent intacts.
 - **[FriendCodes](friend-codes.mts)** — Création, copie et révocation confirmée, liste paginée et actualisable avec durée restante et échéance UTC. Le raccourci se trouve sous Accueil, l’onglet Ajouter un ami restant inaccessible à Sunbird.
+- **[KeepCurrentChannel](keep-current-channel.mts)** — Restauration immédiate du dernier salon vérifié de chaque compte, au démarrage ou au changement de compte. Les réponses tardives ne remplacent plus une navigation manuelle.
 
 ## Dernières intégrations
 
@@ -68,7 +69,6 @@ Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnem
 
 | Plugin Classic | Commit | Fonction et limite actuelle |
 | --- | --- | --- |
-| KeepCurrentChannel | [`4cdac95`](https://github.com/Karmahghosting/midnightcord/commit/4cdac956d2cffe0882876ee3db55553ced1218b7) | Retente l’enregistrement d’un salon après un retour manuel au précédent. Deux redémarrages et une indisponibilité testés sur cache simulé. |
 | PlatformIndicators | [`2711e16`](https://github.com/Karmahghosting/midnightcord/commit/2711e161ce6bd421b57019cd87b4cbf210d12129) | Initialisation depuis les présences de connexion, du serveur et des événements de membres disponibles. Contrôler les plateformes dans le client. |
 | UniversalMention | [`fa628e6`](https://github.com/Karmahghosting/midnightcord/commit/fa628e61d7c2444129c79bbde1881ab6b4942efc) | Suggestions en direct dans un champ ancré au composeur. Insertion après vérification. Pas d’autocomplétion sur le caractère @ du champ natif. |
 | VencordToolbox | [`fb31e09`](https://github.com/Karmahghosting/midnightcord/commit/fb31e09daea4bb1f008bd6a076d12071a2c03b03) | Raccourcis QuickCSS, catalogue de thèmes, dossier local et rechargement selon les capacités disponibles. Les sous-menus Electron ne sont pas repris. |
@@ -301,7 +301,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 
 ## Autres portages partiels
 
-Les quatre tableaux précédents détaillent 37 portages partiels. Les 30 autres figurent ci-dessous.
+Les quatre tableaux précédents détaillent 36 portages partiels. Les 30 autres figurent ci-dessous.
 
 - **BetterFolders** ([`70aa7011`](https://github.com/Karmahghosting/midnightcord/commit/70aa7011094c877c4835a16fc65dbfd8430b6014)) — Animation locale facultative de la colonne. Le placement des icônes de dossier reste à porter.
 - **BetterRoleContext** ([`14fed49`](https://github.com/Karmahghosting/midnightcord/commit/14fed49ab73e521c3a4ae5e7df2bf4166e8a20be)) — La fiche de rôle liste jusqu’à vingt membres vérifiés en cache. Pas d’ouverture depuis une pastille de rôle.

@@ -154,6 +154,44 @@ test("keeps account histories separate while the native account and cache switch
     assert.deepEqual(env.writes, []);
 });
 
+test("switching to a ready account restores immediately and repeated signals share the same check", async t => {
+    let resolve;
+    const delayed = new Promise(ready => { resolve = ready; });
+    const env = fixture(t, { saved: new Map([[prefix + otherAccount, dm(third)]]), hold: () => delayed });
+    await env.start();
+    env.setOwner(otherAccount);
+    env.setPlace({ currentUserId: otherAccount });
+    env.switchTo(otherAccount);
+    env.switchTo(otherAccount);
+    assert.deepEqual(env.reads, [prefix + account, prefix + otherAccount]);
+    assert.equal(env.queries.length, 1);
+    await env.wake();
+    assert.equal(env.queries.length, 1);
+    resolve();
+    await setImmediate();
+    assert.deepEqual(env.opened, ["discord://-/channels/@me/" + third]);
+    await env.wake();
+    assert.equal(env.opened.length, 1);
+    assert.equal(env.timers.length, 1);
+});
+
+test("a fast switch back ignores the previous account's pending restore", async t => {
+    let resolve;
+    const delayed = new Promise(ready => { resolve = ready; });
+    const env = fixture(t, { saved: new Map([[prefix + otherAccount, dm(third)]]), hold: () => delayed });
+    await env.start();
+    env.setOwner(otherAccount);
+    env.setPlace({ currentUserId: otherAccount });
+    env.switchTo(otherAccount);
+    env.setOwner(account);
+    env.setPlace({ currentUserId: account });
+    env.switchTo(account);
+    resolve();
+    await setImmediate();
+    assert.deepEqual(env.opened, []);
+    assert.deepEqual(env.writes, []);
+});
+
 test("leaves a newly selected channel alone if a saved route verifies late", async t => {
     let resolve;
     const delayed = new Promise(ready => { resolve = ready; });

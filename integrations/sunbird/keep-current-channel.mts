@@ -17,6 +17,7 @@ type Session = {
     restoreAttempts: number;
     recordAttempts: number;
     waitingForNavigation: boolean;
+    checking?: boolean;
 };
 
 interface Host {
@@ -124,6 +125,16 @@ export function registerKeepCurrentChannel(host: Host, defaults: { enabled?: boo
         const place = foreground();
         if (!place) return;
         const watched = session?.origin.accountId === place.accountId ? session : start(place);
+        if (watched.checking) return;
+        watched.checking = true;
+        try {
+            await checkChannel(watched, place);
+        } finally {
+            watched.checking = false;
+        }
+    }
+
+    async function checkChannel(watched: Session, place: Place) {
         const { origin, saved } = watched;
         const atOrigin = samePlace(origin, place);
         // A newly selected route takes priority over an initial restore and over delayed cache answers.
@@ -183,8 +194,14 @@ export function registerKeepCurrentChannel(host: Host, defaults: { enabled?: boo
     }
 
     host.onAccountSwitch(accountId => {
+        if (!active) return;
         switchedAccount = isSnowflake(accountId) ? accountId : null;
-        if (session?.origin.accountId !== switchedAccount) session = undefined;
+        if (session?.origin.accountId !== switchedAccount) {
+            session = undefined;
+            // Restore immediately when the foreground already changed. The
+            // existing sampler retries if Discord is still swapping stores.
+            if (running && enabled() && switchedAccount) void sample().catch(() => {});
+        }
         refresh();
     });
     host.onUnload(() => { active = false; session = undefined; });
