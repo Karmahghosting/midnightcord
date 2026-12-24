@@ -23,6 +23,7 @@ type Host = {
         }): Button;
     };
     storage?: { get(key: string): unknown; set(key: string, value: string): void; };
+    sleep?(milliseconds: number): Promise<void>;
     onUnload?(handler: () => void): void;
     onAccountSwitch?(handler: (account: string | null) => void): void;
 };
@@ -45,6 +46,7 @@ export function registerSilentMessageToggle(host: Host, defaults: Defaults = {})
     let owner: string | undefined;
     let armed: string | undefined;
     let saved = false;
+    let watching = false;
     const settings = host.settings.define({
         silentMessageToggleEnabled: {
             type: "switch", title: "Afficher le bouton d’envoi silencieux", default: defaults.enabled === true, onChange: refresh
@@ -55,7 +57,12 @@ export function registerSilentMessageToggle(host: Host, defaults: Defaults = {})
         silentMessagePersistence: {
             type: "select", title: "Conserver le mode silencieux", options,
             default: options.find(choice => choice.value === defaults.persistState)?.value ?? "none",
-            onChange() { disarm(); refresh(); }
+            onChange() {
+                if (!armed || !place() || settings.silentMessagePersistence === "none") return disarm();
+                armed = "*";
+                if (saved || settings.silentMessagePersistence === "restarts") write(settings.silentMessagePersistence === "restarts");
+                update();
+            }
         }
     });
 
@@ -72,6 +79,24 @@ export function registerSilentMessageToggle(host: Host, defaults: Defaults = {})
         if (saved) write(false);
         armed = undefined;
         update();
+    }
+
+    // The desktop host has no channel-select event. Only watch while a
+    // channel-specific toggle is armed, even if the user never sends there.
+    async function watchChannel() {
+        if (watching || !host.sleep) return;
+        watching = true;
+        try {
+            while (active && armed && armed !== "*") {
+                await host.sleep(150);
+                if (!active || !armed || armed === "*") break;
+                if (!place()) disarm();
+            }
+        } catch {
+            if (active && armed && armed !== "*") disarm();
+        } finally {
+            watching = false;
+        }
     }
 
     function place(context?: Place) {
@@ -112,6 +137,7 @@ export function registerSilentMessageToggle(host: Host, defaults: Defaults = {})
                     if (armed) return disarm();
                     armed = settings.silentMessagePersistence === "none" ? channel : "*";
                     if (settings.silentMessagePersistence === "restarts") write(true);
+                    if (armed !== "*") void watchChannel();
                     update();
                 }
             });

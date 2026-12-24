@@ -5,14 +5,20 @@ Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midn
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Midnightcord | 69 | 14 | 55 | 138 |
-| Hérités | 102 | 56 | 120 | 278 |
-| Total | 171 | 70 | 175 | 416 |
+| Hérités | 102 | 55 | 121 | 278 |
+| Total | 171 | 69 | 176 | 416 |
 
 La jauge de [midnightcord.fr](https://midnightcord.fr/) mesure la part des plugins dont au moins une fonction a été portée. Elle additionne les colonnes « Partiels identifiés » et « À vérifier » et divise le résultat par le total. Pour chaque nouveau portage, déplacer le plugin dans sa ligne d’origine et actualiser la ligne Total au même commit. Le site relit ce tableau automatiquement.
 
-Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 175 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
+Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 176 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
 
 Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cfa6391270ecad36af3d3023c07d3eed67bad42) contient 81 composants WASM. Chacun a réussi un cycle d’activation, de désactivation et de réactivation dans le simulateur Windows de Sunbird. Plusieurs plugins utilisent le même composant. Le nombre de composants ne sert donc pas au calcul de la jauge.
+
+## Portages en attente de vérification dans Discord
+
+Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnement en session restent à vérifier.
+
+- **[SilentMessageToggle](silent-message-toggle.mts)** — Le bouton se réinitialise dès qu’un changement de salon est détecté, même sans envoi. Trois modes de persistance et désactivation automatique testés. Sunbird lit le salon toutes les 150 ms pendant l’armement local. Un aller-retour plus rapide peut lui échapper.
 
 ## Dernières intégrations
 
@@ -22,7 +28,7 @@ Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cf
 | CleanChannelName | [`9433515`](https://github.com/Karmahghosting/midnightcord/commit/9433515c9216400f3336b2322783a69c7ff45572) | Noms simplifiés dans les onglets, les favoris, la recherche vocale et les libellés de la barre latérale compatible. Le nom original reste accessible. Vérifier le rendu et le changement de serveur. |
 | NoDMWhileStreaming | [`78c56fd`](https://github.com/Karmahghosting/midnightcord/commit/78c56fd35d6c8ce2e84a8e53371910baba31da36) | Alertes des MP et, au choix, des groupes filtrées pendant le partage ou en mode manuel Midnightcord. Option séparée pour masquer la liste privée entière. Vérifier les lignes natives, le retour après partage et les alertes Discord. Le réglage manuel de Discord n’est pas observé. |
 
-## Lot de 13 plugins
+## Médias, messages et activités
 
 | Plugin Classic | Commit | Fonction et limite actuelle |
 | --- | --- | --- |
@@ -82,7 +88,7 @@ Les tests du fork couvrent 703 tests unitaires et sept scénarios isolés. Le co
 
 ### Vérification du lot [`e258d51`](https://github.com/Karmahghosting/midnightcord/commit/e258d5121141894b8e8190e175a33c87ffd1bae2) à [`b338b6e`](https://github.com/Karmahghosting/midnightcord/commit/b338b6e06f86858ea41c49b3f038f560102e1811)
 
-Le comptage des noms dans les sources et dans ce fichier donne 70 portages partiels, dont 12 repris dans le lot précédent. Les 58 autres ont été examinés. Les 50 changements de plugins ont chacun leur commit et des tests ciblés. Ils restent classés partiels jusqu’aux essais dans Discord.
+À cette étape, le relevé comptait 70 portages partiels, dont 12 repris dans le lot précédent. Les 58 autres ont été examinés. Les 50 changements de plugins ont chacun leur commit et des tests ciblés. Les limites connues figurent dans les tableaux et la liste ci-dessous.
 
 Le paquet de développement contient 81 composants WASM. Les 3 548 tests Node passent, dont 8 tests optionnels rejoués séparément avec les DLL et fichiers de test locaux. Les 93 tests Rust de 16 composants, le typage strict des 43 fichiers TypeScript modifiés et les 5 tests ciblés du SDK passent. Les scénarios GIF et Cloud utilisent un transport simulé avec le paquet compilé et les numéros de version 2.0.101321 et 2.0.102170. Aucun compte réel n’a servi à ces essais.
 
@@ -294,7 +300,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 
 ## Autres portages partiels
 
-Les quatre tableaux précédents détaillent 38 portages partiels. Les 32 autres figurent ci-dessous.
+Les quatre tableaux précédents détaillent 38 portages partiels. Les 31 autres figurent ci-dessous.
 
 - **BetterFolders** ([`70aa7011`](https://github.com/Karmahghosting/midnightcord/commit/70aa7011094c877c4835a16fc65dbfd8430b6014)) — Animation locale facultative de la colonne. Le placement des icônes de dossier reste à porter.
 - **BetterRoleContext** ([`14fed49`](https://github.com/Karmahghosting/midnightcord/commit/14fed49ab73e521c3a4ae5e7df2bf4166e8a20be)) — La fiche de rôle liste jusqu’à vingt membres vérifiés en cache. Pas d’ouverture depuis une pastille de rôle.
@@ -320,7 +326,6 @@ Les quatre tableaux précédents détaillent 38 portages partiels. Les 32 autres
 - **ReviewDB** ([`5f9c6bb5`](https://github.com/Karmahghosting/midnightcord/commit/5f9c6bb5ac5240db8503d796d8a84e77a4eb6cf9)) — Connexion Discord sur accord pour le panneau actif, avis sur une ligne, modification, vote et retrait du vote. À vérifier avec le service.
 - **RoleColorEverywhere** ([`76c7641`](https://github.com/Karmahghosting/midnightcord/commit/76c764147903d25227b8e83cefa35ea2bcbe531b)) — Teinte du texte et pastille de rôle facultative dans la liste des membres, limitée au serveur actif. Mentions, réactions et sondages restent à porter.
 - **Signature** ([`9e4a351`](https://github.com/Karmahghosting/midnightcord/commit/9e4a3510caaa09430af79183bb83e15c1ed87031)) — Insertion manuelle ou signature automatique facultative en WASM, commune aux comptes. Respecte la pause, les messages chiffrés et la limite de 2 000 unités UTF-16. Éviter de cumuler les deux versions automatiques.
-- **SilentMessageToggle** ([`b338b6e`](https://github.com/Karmahghosting/midnightcord/commit/6cf82020c29478b33d85863450294621e26662b1)) — Bouton dans le composeur et Backpack, trois modes de persistance et désactivation automatique après validation du texte. Vérifier la réinitialisation en changeant de salon puis en revenant sans envoyer de message.
 - **SmartPingFilters** ([`62b7cd9`](https://github.com/Karmahghosting/midnightcord/commit/62b7cd946a6be2145903d196fb2bc4df11ee7449)) — Filtres Midnightcord et demande de silence des mentions privées sur le fork. Les alertes natives des serveurs et le contrôle des badges restent à porter.
 - **ToastNotifications** ([`99a0708a`](https://github.com/Karmahghosting/midnightcord/commit/99a0708a746610be84771b6f8d1c75e72c2494b5)) — Niveaux et sourdines du salon, de la catégorie et du serveur dans le cache vérifié. Les exceptions des amis et salons sélectionnés restent prioritaires. Suspension pendant le partage et en mode Streamer Midnightcord.
 - **UrlHighlighter** ([`1228f04`](https://github.com/Karmahghosting/midnightcord/commit/1228f04884c7d63d1121c592e288eb48e64e33fc)) — Couleur du texte facultative pour un message composé uniquement d’un lien correspondant. Pour les messages mixtes, le SDK ne sait pas isoler le lien et le domaine reste sous le texte.
