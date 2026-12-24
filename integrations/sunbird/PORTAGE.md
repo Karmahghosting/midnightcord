@@ -1,16 +1,24 @@
 # Suivi du portage de Midnightcord
 
-Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midnightcord/tree/5abb05f584dc040204e292dc0f0691016769b929/src) après le commit `d200366`. Le relevé compte une fois chaque nom de plugin de bureau, y compris les modules renommés pour Sunbird. Il exclut les modules internes et les cibles réservées au Web ou à Equibop.
+Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midnightcord/tree/5abb05f584dc040204e292dc0f0691016769b929/src) après le commit `658231d`. Le relevé compte une fois chaque nom de plugin de bureau, y compris les modules renommés pour Sunbird. Il exclut les modules internes et les cibles réservées au Web ou à Equibop.
 
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
-| Midnightcord | 70 | 13 | 55 | 138 |
-| Hérités | 104 | 53 | 121 | 278 |
-| Total | 174 | 66 | 176 | 416 |
+| Midnightcord | 69 | 14 | 55 | 138 |
+| Hérités | 102 | 55 | 121 | 278 |
+| Total | 171 | 69 | 176 | 416 |
 
-Le relevé initial comptait 209 noms sans intégration repérée. Les trois derniers lots ont apporté 35 intégrations. Les 13 dernières restent partielles, avec quatre composants Rust et neuf modules dans DesktopSuite. Les tests utilisent des comptes fictifs. Les 176 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Le nombre de composants Rust diffère du nombre de plugins car plusieurs fonctions sont regroupées dans la suite de bureau.
+Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 176 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
 
 ## Dernières intégrations
+
+| Plugin Classic | Commit | Fonction et limite actuelle |
+| --- | --- | --- |
+| OnePingPerDM | [`5dd5e17`](https://github.com/Karmahghosting/midnightcord/commit/5dd5e170b5dca6e4efa205e56b560da34f4bf48d) | Grouper les alertes Midnightcord des MP non lus, avec exceptions par personne ou mention. Le son natif reste à porter. |
+| CleanChannelName | [`f4e3b7c`](https://github.com/Karmahghosting/midnightcord/commit/f4e3b7c7f95f5bb76351c6daaeaa17d964b08253) | Simplifier les noms dans les onglets, les favoris de salons et la recherche vocale de Midnightcord. La liste latérale de Discord reste à porter. |
+| NoDMWhileStreaming | [`658231d`](https://github.com/Karmahghosting/midnightcord/commit/658231d369994b7c1f1f9afecc0b656defcceecc) | Masquer les nouvelles alertes Midnightcord des MP et, au choix, des groupes pendant un partage observé sur le compte actif. La barre latérale, les notifications Discord et le mode Streamer manuel restent à porter. |
+
+## Lot de 13 plugins
 
 | Plugin Classic | Commit | Fonction et limite actuelle |
 | --- | --- | --- |
@@ -71,7 +79,7 @@ Le relevé initial comptait 209 noms sans intégration repérée. Les trois dern
 
 Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les réglages et des tests, créer un commit isolé puis rejouer les tests sur ce commit. Retirer le nom de la liste quand le paquet charge le module et préciser les écarts connus. Conserver les changements de progression séparés des corrections techniques.
 
-### Plugins Midnightcord (70)
+### Plugins Midnightcord (69)
 
 - [ ] AlwaysTrust
 - [ ] AntiDeleteMessage
@@ -118,7 +126,6 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] MultiInstance
 - [ ] MuteAllServers
 - [ ] MutualScanner
-- [ ] NoDMWhileStreaming
 - [ ] NoUnblockToJump
 - [ ] PasscodeLock
 - [ ] PrivateBrowser
@@ -144,7 +151,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] VoiceMessages
 - [ ] VolumeBooster
 
-### Plugins hérités (104)
+### Plugins hérités (102)
 
 - [ ] AltKrispSwitch
 - [ ] AlwaysAnimate
@@ -156,7 +163,6 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] BlockKrisp
 - [ ] BypassPinPrompt
 - [ ] BypassStatus
-- [ ] CleanChannelName
 - [ ] CleanerChannelGroups
 - [ ] ClipsEnhancements
 - [ ] ColorSighted
@@ -213,7 +219,6 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] NoServerEmojis
 - [ ] NoSystemBadge
 - [ ] NoTypingAnimation
-- [ ] OnePingPerDM
 - [ ] OrbolayBridge
 - [ ] OverrideForumDefaults
 - [ ] PartyMode
@@ -253,7 +258,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 
 ## Autres portages partiels
 
-Les trois tableaux précédents détaillent 34 portages partiels. Les 32 autres figurent ci-dessous.
+Les quatre tableaux précédents détaillent 37 portages partiels. Les 32 autres figurent ci-dessous.
 
 - **BetterFolders** — Animation de la barre et placement des icônes à terminer.
 - **BetterRoleContext** — Il manque la liste des membres et le menu depuis une pastille de rôle.
