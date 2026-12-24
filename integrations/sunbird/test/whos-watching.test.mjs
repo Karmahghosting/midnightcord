@@ -25,7 +25,10 @@ function fixture(t, override) {
         ui: {
             currentPlace: () => ({ currentUserId: me }),
             supportsRevocablePageOnClose: true,
-            addHeaderButton(b) { buttons.push(b); return () => buttons.splice(buttons.indexOf(b), 1); },
+            addHeaderButton(b) {
+                buttons.push(b);
+                return Object.assign(() => buttons.splice(buttons.indexOf(b), 1), { update(patch) { Object.assign(b, patch); } });
+            },
             openRevocablePage(page) { pages.push(page); return { revoke() { page.closed = true; page.onClose(); } }; },
             toast(text) { toasts.push(text); }
         },
@@ -74,6 +77,45 @@ test("Shows only viewers on my own stream, looks up their local names on demand 
     f.hooks.end({ stream_key }, true);
     assert.equal(f.pages[1].closed, true);
     assert.equal(f.buttons.length, 0);
+});
+
+test("native hover labels are opt-in, bounded and never expose unresolved viewer IDs", async t => {
+    const f = fixture(t);
+    f.hooks.create(data, true);
+    await f.tick();
+    assert.deepEqual(f.reads, []);
+    f.change("whosWatchingHoverNames", true);
+    await f.tick();
+    assert.match(f.buttons[0].label, /\(1\) · Mina$/u);
+    const ids = Array.from({ length: 10 }, (_, n) => String(BigInt(who) + BigInt(n)));
+    f.hooks.update({ stream_key, viewer_ids: ids }, true);
+    await f.tick();
+    assert.equal(f.reads.at(-1).length, 5);
+    assert.match(f.buttons[0].label, /\(10\) · Mina \+9$/u);
+    assert.doesNotMatch(f.buttons[0].label, /[0-9]{17,}/u);
+    f.change("whosWatchingHoverNames", false);
+    assert.doesNotMatch(f.buttons[0].label, /Mina/u);
+    assert.deepEqual(f.pages, []);
+});
+
+test("pending hover reads cannot update a revoked header or another session", async t => {
+    for (const revoke of [
+        f => f.change("whosWatchingHoverNames", false),
+        f => f.change("whosWatchingShowPanel", false),
+        f => f.hooks.update({ stream_key, viewer_ids: [] }, true),
+        f => f.switchAccount(who), f => f.foreground(who), f => f.unload()
+    ]) {
+        const result = Promise.withResolvers();
+        const f = fixture(t, () => result.promise);
+        f.change("whosWatchingHoverNames", true);
+        f.hooks.create(data, true);
+        const before = f.buttons[0];
+        revoke(f);
+        result.resolve([{ id: who, name: "Mina" }]);
+        await f.tick();
+        assert.doesNotMatch(before.label, /Mina/u);
+        assert.ok(!f.buttons.some(button => button.label.includes("Mina")));
+    }
 });
 
 test("Does not infer an audience from other streams, stale sessions or malformed viewer lists", t => {
