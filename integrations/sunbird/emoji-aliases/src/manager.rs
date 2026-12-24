@@ -4,7 +4,8 @@ pub const ROOT: u32 = 0;
 pub const NAME: u32 = 1;
 pub const EMOJI: u32 = 2;
 pub const SAVE: u32 = 3;
-pub const FIRST_ROW: u32 = 4;
+pub const CLEAR: u32 = 4;
+pub const FIRST_ROW: u32 = 5;
 const VIEW_SIZE: u32 = 64;
 const FIELD_LIMIT: usize = 128;
 
@@ -50,7 +51,7 @@ impl Draft {
 
     pub fn values(&self) -> Result<(&str, &str), &'static str> {
         let name = self.name.as_deref().ok_or("Indique un nom d’alias valide.")?;
-        let emoji = self.emoji.as_deref().ok_or("Choisis un seul émoji Unicode.")?;
+        let emoji = self.emoji.as_deref().ok_or("Choisis un seul émoji Unicode ou un code Discord.")?;
         Ok((name, emoji))
     }
 }

@@ -1,5 +1,5 @@
 /*
- * Midnightcord port of the Unicode alias feature of FavEmojiFirst.
+ * Midnightcord port of the alias feature of FavEmojiFirst.
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
@@ -91,7 +91,7 @@ fn shape() -> CommandShape {
     CommandShape::Subcommands(vec![
         subcommand("ajouter", "Enregistrer un alias local", vec![
             name(),
-            text_option("emoji", "Un seul émoji Unicode", 48),
+            text_option("emoji", "Un seul émoji Unicode ou un code Discord", 57),
         ]),
         subcommand("lister", "Afficher les alias du compte", vec![]),
         subcommand("retirer", "Retirer un alias local", vec![name()]),
@@ -124,7 +124,7 @@ fn manage_aliases(invocation: &Invocation) -> Result<String, &'static str> {
     let response = match action.as_str() {
         "ajouter" => {
             let name = argument(invocation, "nom").ok_or("Indique un nom d’alias.")?;
-            let emoji = argument(invocation, "emoji").ok_or("Choisis un seul émoji Unicode.")?;
+            let emoji = argument(invocation, "emoji").ok_or("Choisis un seul émoji Unicode ou un code Discord.")?;
             aliases.insert(name, emoji)?;
             "Alias enregistré."
         }
@@ -169,7 +169,7 @@ struct MidnightcordEmojiAliases;
 #[sunbird_sdk::plugin(
     platform: "desktop",
     grants: [],
-    description: "Ajoute les alias d’émojis Unicode à l’autocomplétion du composeur.",
+    description: "Ajoute des alias d’émojis Unicode et de serveur à l’autocomplétion du composeur.",
     version: "0.1.0",
     author: "Midnightcord, port de FavEmojiFirst",
     enabled: false,

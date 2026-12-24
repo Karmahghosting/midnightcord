@@ -16,12 +16,12 @@ use crate::plugin::{
 
 use crate::{
     aliases::Aliases,
-    manager::{Draft, EMOJI, FIRST_ROW, NAME, ROOT, SAVE, Scope},
+    manager::{CLEAR, Draft, EMOJI, FIRST_ROW, NAME, ROOT, SAVE, Scope},
     plugin::{ACCOUNT_UNKNOWN, current_account, load_aliases, save_aliases},
 };
 
 const OPEN_KEY: &str = "openEmojiAliases";
-const TITLE: &str = "Alias d’émojis Unicode";
+const TITLE: &str = "Alias d’émojis";
 
 thread_local! {
     static LAST_TAG: Cell<u32> = const { Cell::new(0) };
@@ -39,7 +39,7 @@ struct AliasDialog {
 impl AliasDialog {
     fn open(scope: Scope, aliases: &Aliases) -> Result<Self, UiError> {
         let root = column(scope.base)?;
-        for (tag, placeholder) in [(NAME, "Nom de l’alias"), (EMOJI, "Un émoji Unicode")] {
+        for (tag, placeholder) in [(NAME, "Nom de l’alias"), (EMOJI, "Émoji Unicode, <:nom:id> ou <a:nom:id>")] {
             let input = Node::create(
                 scope.base + tag,
                 &Component::Input(Input {
@@ -85,6 +85,10 @@ impl AliasDialog {
         let footer = column(scope.base)?;
         let save = button(scope.base + SAVE, "Enregistrer l’alias".to_owned(), ButtonStyle::Primary)?;
         footer.insert(&save, None);
+        if !rows.is_empty() {
+            let clear = button(scope.base + CLEAR, "Retirer tous les alias".to_owned(), ButtonStyle::Ghost)?;
+            footer.insert(&clear, None);
+        }
         let mounted = open_dialog(
             &Dialog {
                 title: TITLE.to_owned(),
@@ -187,19 +191,26 @@ fn add_alias(scope: Scope) -> Result<(), &'static str> {
     save(scope, &aliases, "Alias enregistré.")
 }
 
-async fn remove_alias(scope: Scope, index: usize) -> Result<(), &'static str> {
-    let row = OPEN.with_borrow_mut(|open| {
+async fn remove_aliases(scope: Scope, index: Option<usize>) -> Result<(), &'static str> {
+    let rows = OPEN.with_borrow_mut(|open| {
         let view = open.as_mut().filter(|view| view.scope == scope && !view.confirming)?;
-        let row = view.rows.get(index)?.clone();
+        if view.rows.is_empty() || index.is_some_and(|i| i >= view.rows.len()) { return None; }
         view.confirming = true;
-        Some(row)
+        Some(view.rows.clone())
     });
-    let Some((name, emoji)) = row else { return Ok(()) };
+    let Some(rows) = rows else { return Ok(()) };
+    let (title, message, label) = match index {
+        Some(i) => {
+            let (name, emoji) = &rows[i];
+            ("Retirer cet alias ?", format!(":{name}: {emoji}"), "Retirer l’alias")
+        }
+        None => ("Retirer tous les alias ?", format!("Les {} alias de ce compte seront supprimés.", rows.len()), "Tout retirer"),
+    };
     let choice = choose(
-        Some("Retirer cet alias ?".to_owned()),
-        Some(format!(":{name}: {emoji}")),
+        Some(title.to_owned()),
+        Some(message),
         vec![
-            Choice { label: "Retirer l’alias".to_owned(), icon: None, danger: true },
+            Choice { label: label.to_owned(), icon: None, danger: true },
             Choice { label: "Annuler".to_owned(), icon: None, danger: false },
         ],
     ).await;
@@ -215,8 +226,14 @@ async fn remove_alias(scope: Scope, index: usize) -> Result<(), &'static str> {
         return Ok(());
     }
     let mut aliases = load_aliases(scope.account)?;
-    aliases.remove_if_unchanged(&name, &emoji)?;
-    save(scope, &aliases, "Alias retiré.")
+    if let Some(i) = index {
+        let (name, emoji) = &rows[i];
+        aliases.remove_if_unchanged(name, emoji)?;
+        save(scope, &aliases, "Alias retiré.")
+    } else {
+        aliases.clear_if_unchanged(&rows)?;
+        save(scope, &aliases, "Tous les alias de ce compte ont été retirés.")
+    }
 }
 
 pub async fn handle(tag: u32, event: Event) {
@@ -245,7 +262,8 @@ pub async fn handle(tag: u32, event: Event) {
             }
             add_alias(scope)
         }
-        (row, Event::Press) if row >= FIRST_ROW => remove_alias(scope, (row - FIRST_ROW) as usize).await,
+        (CLEAR, Event::Press) => remove_aliases(scope, None).await,
+        (row, Event::Press) if row >= FIRST_ROW => remove_aliases(scope, Some((row - FIRST_ROW) as usize)).await,
         _ => return,
     };
     if let Err(message) = result

@@ -1,5 +1,5 @@
 /*
- * Midnightcord port of the Unicode alias feature of FavEmojiFirst.
+ * Midnightcord port of the alias feature of FavEmojiFirst.
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
@@ -84,6 +84,19 @@ fn unicode_emoji(value: &str) -> bool {
     value.split('\u{200d}').enumerate().all(|(index, part)| emoji_element(part, index > 0))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Emoji<'a> {
+    Unicode(&'a str),
+    Custom(u64),
+}
+
+fn identity(value: &str) -> Option<Emoji<'_>> {
+    if let Some((_, id)) = crate::custom_emoji::parse(value) {
+        return Some(Emoji::Custom(id));
+    }
+    unicode_emoji(value).then_some(Emoji::Unicode(value))
+}
+
 impl Aliases {
     pub fn from_storage(stored: Option<&str>) -> Result<Self, &'static str> {
         let Some(stored) = stored else {
@@ -104,8 +117,7 @@ impl Aliases {
             let (name, emoji) = row.split_once(':').ok_or(invalid)?;
             if aliases.len() >= MAX_ALIASES
                 || alias_name(name).as_deref() != Some(name)
-                || !unicode_emoji(emoji)
-                || !emojis.insert(emoji)
+                || !emojis.insert(identity(emoji).ok_or(invalid)?)
                 || aliases.insert(name.to_owned(), emoji.to_owned()).is_some()
             {
                 return Err(invalid);
@@ -115,8 +127,8 @@ impl Aliases {
     }
 
     pub fn to_storage(&self) -> String {
-        // Sunbird stores JSON text. Neither a validated name nor a validated
-        // emoji can contain the separators or a JSON escape character.
+        // A custom emoji can contain colons. The first separates the alias
+        // from the emoji. Neither field can contain a semicolon or quote.
         let mut record = String::from("\"1");
         for (name, emoji) in self.rows() {
             record.push(';');
@@ -135,13 +147,11 @@ impl Aliases {
     pub fn insert(&mut self, input: &str, emoji: &str) -> Result<(), &'static str> {
         let name = alias_name(input).ok_or("Utilise un alias de 2 à 32 lettres, chiffres ou underscores.")?;
         let emoji = emoji.trim();
-        if !unicode_emoji(emoji) {
-            return Err("Choisis un seul émoji Unicode.");
-        }
+        let key = identity(emoji).ok_or("Choisis un seul émoji Unicode ou un code Discord <:nom:id>.")?;
         if let Some(existing) = self.0.get(&name) {
-            return if existing == emoji { Ok(()) } else { Err("Cet alias est déjà utilisé.") };
+            if identity(existing) != Some(key) { return Err("Cet alias est déjà utilisé."); }
         }
-        let previous_name = self.0.iter().find(|(_, value)| *value == emoji).map(|(name, _)| name.clone());
+        let previous_name = self.0.iter().find(|(_, value)| identity(value) == Some(key)).map(|(name, _)| name.clone());
         if let Some(previous) = previous_name {
             self.0.remove(&previous);
         } else if self.0.len() >= MAX_ALIASES {
@@ -158,6 +168,14 @@ impl Aliases {
         self.remove(name)
     }
 
+    pub fn clear_if_unchanged(&mut self, expected: &[(String, String)]) -> Result<(), &'static str> {
+        if !self.0.iter().eq(expected.iter().map(|(name, value)| (name, value))) {
+            return Err("Les alias ont changé. Rouvre la liste pour les retirer.");
+        }
+        self.0.clear();
+        Ok(())
+    }
+
     pub fn remove(&mut self, input: &str) -> Result<(), &'static str> {
         let name = alias_name(input).ok_or("Utilise un alias de 2 à 32 lettres, chiffres ou underscores.")?;
         self.0.remove(&name).map(|_| ()).ok_or("Cet alias est introuvable.")
@@ -167,6 +185,35 @@ impl Aliases {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_aliases_roundtrip_without_collisions_and_follow_the_emoji_id() {
+        let mut book = Aliases::from_storage(Some(r#""1;cat:🐈""#)).unwrap();
+        let original = "<a:cat:123456789012345678>";
+        let renamed = "<a:kitty:123456789012345678>";
+        book.insert("kitty", original).unwrap();
+        assert_eq!(Aliases::from_storage(Some(&book.to_storage())).unwrap(), book);
+        assert!(book.insert("cat", original).is_err());
+        assert!(book.insert("kitty", "<a:kitty:123456789012345679>").is_err());
+        book.insert("kitty", renamed).unwrap();
+        assert!(book.remove_if_unchanged("kitty", original).is_err());
+        book.insert("kitten", renamed).unwrap();
+        assert_eq!(book.rows().collect::<Vec<_>>(), [("cat", "🐈"), ("kitten", renamed)]);
+        assert!(Aliases::from_storage(Some(&format!(r#""1;one:{original};two:{renamed}""#))).is_err());
+    }
+
+    #[test]
+    fn clearing_aliases_requires_the_exact_list_seen_at_confirmation() {
+        let mut book = Aliases::default();
+        book.insert("one", "🙂").unwrap();
+        let before = vec![("one".to_owned(), "🙂".to_owned())];
+        book.insert("two", "<:hello:123456789012345678>").unwrap();
+        assert!(book.clear_if_unchanged(&before).is_err());
+        assert_eq!(book.rows().count(), 2);
+        book.remove("two").unwrap();
+        book.clear_if_unchanged(&before).unwrap();
+        assert_eq!(book.to_storage(), r#""1""#);
+    }
 
     #[test]
     fn validates_a_single_unicode_emoji() {
