@@ -16,7 +16,7 @@ const dayMs = 86_400_000;
 const dateAt = days => new Date(now - days * dayMs).toISOString();
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { enabled = true, readGate, header = false, showFriends = false } = {}) {
+function fixture(t, { enabled = true, readGate, header = false, showFriends = false, members = false, input = false } = {}) {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE relationships(k TEXT PRIMARY KEY, v BLOB);");
     t.after(() => db.close());
@@ -30,9 +30,9 @@ function fixture(t, { enabled = true, readGate, header = false, showFriends = fa
         friendshipRanksEnabled: enabled,
         ...(header && { friendshipRanksShowFriendsInChat: showFriends })
     };
-    const queriesReturned = [], badgeUpdates = [], timers = [];
+    const queriesReturned = [], badgeUpdates = [], memberUpdates = [], timers = [];
     const hooks = new Map(), gateway = { relationshipAdd: {}, relationshipUpdate: {}, relationshipRemove: {} };
-    let schema, action, switchAccount, unload, removed, headerAction, headerRemoved;
+    let schema, action, switchAccount, unload, removed, headerAction, headerRemoved, memberAction, memberRemoved;
     let clock = now;
     const module = registerFriendshipRanks({
         stores: { async sql(query, ...args) {
@@ -45,7 +45,7 @@ function fixture(t, { enabled = true, readGate, header = false, showFriends = fa
         settings: { define(value) { schema = value; return settings; } },
         onAccountSwitch(handler) { switchAccount = handler; },
         onUnload(handler) { unload = handler; },
-        ...(header && {
+        ...((header || members) && {
             gateway,
             hook(signal, handler) { hooks.set(signal, handler.after); },
             sleep(delay) {
@@ -58,6 +58,15 @@ function fixture(t, { enabled = true, readGate, header = false, showFriends = fa
             addProfileSection(spec) { profile.section = spec; return () => { delete profile.section; }; },
             addProfileTab(spec) { profile.tab = spec; return () => { delete profile.tab; }; },
             supportsRevocablePageOnClose: true,
+            supportsRevocablePageInput: input,
+            ...(members && {
+                addMemberDecoration(options) {
+                    memberAction = options;
+                    return Object.assign(() => { memberRemoved = true; }, { update(userId) {
+                        memberUpdates.push({ userId, result: userId ? memberAction.render({ userId }) : undefined });
+                    } });
+                }
+            }),
             ...(header && {
                 addMessageHeaderDecoration(options) {
                     headerAction = options;
@@ -89,6 +98,9 @@ function fixture(t, { enabled = true, readGate, header = false, showFriends = fa
         get removed() { return removed; },
         profile,
         get headerRemoved() { return headerRemoved; },
+        get memberRemoved() { return memberRemoved; },
+        memberUpdates,
+        rank(userId = friend) { return memberAction?.render({ userId }); },
         render(userId = friend) { return headerAction?.render({ userId }); },
         showFriends(value) { settings.friendshipRanksShowFriendsInChat = value; schema.friendshipRanksShowFriendsInChat.onChange(); },
         event(name, payload, ok = true) { hooks.get(gateway[name])?.(payload, ok); },
@@ -105,6 +117,81 @@ function fixture(t, { enabled = true, readGate, header = false, showFriends = fa
         }
     };
 }
+
+test("the Windows profile and member decoration loads only requested validated ranks, independently of chat", async t => {
+    const f = fixture(t, { members: true, header: true });
+    f.put(dateAt(365), { user: { id: friend, username: "not projected" } }, friend.padStart(20, "0"));
+    assert.equal(f.render(), null);
+    assert.equal(f.rank(account), null);
+    assert.equal(f.rank("bad"), null);
+    assert.equal(f.rank(), null);
+    assert.equal(f.rank(), null);
+    assert.equal(f.rank(other), null);
+    await flush();
+    assert.deepEqual(f.queries, [[account, JSON.stringify([friend, other])]]);
+    assert.deepEqual(f.queriesReturned[0], [{ owner: 1, id: null, since: null }, { owner: 0, id: friend, since: dateAt(365) }]);
+    assert.equal(f.rank(), "Star");
+    assert.equal(f.rank(other), null);
+    assert.deepEqual(f.memberUpdates.at(-1), { userId: friend, result: "Star" });
+    assert.deepEqual(f.badgeUpdates, []);
+    f.event("relationshipRemove", { id: friend });
+    assert.equal(f.rank(), null);
+    f.advance(30_001);
+    f.timers[0].resolve();
+    await flush();
+    assert.equal(f.rank(), null, "an older row cannot restore a revoked friendship");
+    f.put(dateAt(10), {}, friend.padStart(20, "0"));
+    f.event("relationshipAdd", { id: friend });
+    f.rank();
+    await flush();
+    assert.equal(f.rank(), "Sprout");
+    f.unload();
+    assert.equal(f.memberRemoved, true);
+    assert.equal(f.rank(), null);
+});
+
+test("profile decorations discard delayed dates after account changes, removals or disabling", async t => {
+    for (const stop of [f => f.move(other), f => f.event("relationshipRemove", { id: friend }),
+        f => { f.settings.friendshipRanksEnabled = false; f.schema.friendshipRanksEnabled.onChange(); }]) {
+        const gate = Promise.withResolvers();
+        const f = fixture(t, { members: true, readGate: () => gate.promise });
+        f.put(dateAt(35));
+        f.rank();
+        await flush();
+        stop(f);
+        gate.resolve();
+        await flush();
+        assert.equal(f.rank(), null);
+        assert.ok(!f.memberUpdates.some(item => item.result));
+    }
+});
+
+test("settings and Backpack list all seven ranks and look up only a current, selected friendship", async t => {
+    const f = fixture(t, { input: true, members: true });
+    f.put(dateAt(365));
+    assert.equal(f.schema.friendshipRanksOpen.onPress, f.module.buttons[0].onPress);
+    f.schema.friendshipRanksOpen.onPress();
+    const picker = f.pages.at(-1);
+    assert.deepEqual(picker.sections.slice(1).map(row => row.title), ["Sprout", "Blooming", "Burning", "Fighter", "Star", "Royal", "Besties"]);
+    const input = picker.sections[0];
+    input.onSubmit(account);
+    input.onSubmit("invalid");
+    assert.deepEqual(f.queries, []);
+    input.onSubmit(friend);
+    input.onSubmit(friend);
+    await flush();
+    assert.equal(picker.revoked, true);
+    assert.deepEqual(f.queries, [[account, friend]]);
+    assert.equal(f.pages.at(-1).sections[0].title, "Star");
+    f.event("relationshipRemove", { id: friend });
+    assert.equal(f.pages.at(-1).revoked, true);
+    f.schema.friendshipRanksOpen.onPress();
+    const stale = f.pages.at(-1).sections[0];
+    f.move(other);
+    f.move(account);
+    stale.onSubmit(friend);
+    assert.equal(f.queries.length, 1);
+});
 
 test("shows the verified rank in profile surfaces and invalidates it on removal", async t => {
     const f = fixture(t, { header: true });
@@ -141,7 +228,8 @@ test("all Classic thresholds yield one native rank, including exact threshold da
 test("no rank for foreign caches, non-friends, duplicates, unknown dates or identity mismatches", async t => {
     const f = fixture(t);
     for (const [since, options] of [[null, {}], [dateAt(-1), {}], ["2024-02-31T12:00:00Z", {}],
-        [dateAt(180), { type: 2 }], [dateAt(180), { type: 3 }], [dateAt(180), { user: { id: other } }]]) {
+        [dateAt(180), { type: 2 }], [dateAt(180), { type: 3 }], [dateAt(180), { user: { id: other } }],
+        [dateAt(180), { deleted: true }], [dateAt(180), { deleted_at: dateAt(1) }], [dateAt(180), { redacted: true }]]) {
         f.put(since, options);
         await f.open();
     }
@@ -152,7 +240,7 @@ test("no rank for foreign caches, non-friends, duplicates, unknown dates or iden
     f.put(dateAt(400), { type: 2 }, "second");
     await f.open();
     assert.deepEqual(f.pages, []);
-    assert.equal(f.notices.length, 8);
+    assert.equal(f.notices.length, 11);
 });
 
 test("suppresses stale and malformed offers before reading any cache", async t => {

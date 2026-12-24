@@ -25,6 +25,9 @@ WITH account AS (
 )
 SELECT CASE WHEN json_type(doc, '$.type') = 'integer'
     AND json_extract(doc, '$.type') = 1
+    AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
+    AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
+    AND COALESCE(JSON_TYPE(doc, '$.redacted'), 'null') IN ('null', 'false')
     AND (json_type(doc, '$.user') IS NULL OR (
         json_type(doc, '$.user') = 'object'
         AND json_type(doc, '$.user.id') = 'text' AND json_extract(doc, '$.user.id') = ?2
@@ -34,7 +37,7 @@ SELECT CASE WHEN json_type(doc, '$.type') = 'integer'
 FROM matching;`;
 
 // Header decoration learns only whether each exact requested author is a friend.
-const friendBadgesSql = `
+const friendBadgesSql = (includeDate: boolean) => `
 WITH owner AS (
     SELECT 1 FROM meta WHERE k = 'me' AND CASE
         WHEN LENGTH(CAST(v AS BLOB)) <= 65536 AND JSON_VALID(CAST(v AS TEXT))
@@ -46,7 +49,8 @@ WITH owner AS (
         THEN CAST(r.v AS TEXT) END AS doc
     FROM requested JOIN relationships r ON r.k IN (requested.id, SUBSTR('00000000000000000000' || requested.id, -20))
 ), positive AS (
-    SELECT id FROM documents GROUP BY id
+    SELECT id${includeDate ? `, MAX(CASE WHEN JSON_TYPE(doc, '$.since') = 'text' AND LENGTH(JSON_EXTRACT(doc, '$.since')) <= 32
+        THEN JSON_EXTRACT(doc, '$.since') END) AS since` : ""} FROM documents GROUP BY id
     HAVING COUNT(*) = 1 AND MIN(CASE WHEN JSON_TYPE(doc, '$.id') = 'text' AND JSON_EXTRACT(doc, '$.id') = id
         AND JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') = 1
         AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
@@ -58,24 +62,33 @@ WITH owner AS (
         ))
         THEN 1 ELSE 0 END) = 1
 )
-SELECT 1 AS owner, NULL AS id FROM owner
-UNION ALL SELECT 0, id FROM positive`;
+SELECT 1 AS owner, NULL AS id${includeDate ? ", NULL AS since" : ""} FROM owner
+UNION ALL SELECT 0, id${includeDate ? ", since" : ""} FROM positive`;
 
 export const maxFriendBadgeBatch = 16;
 
 export async function readCachedFriends(store: FriendshipDateStore, account: string, users: readonly string[]) {
-    const friends = new Set<string>();
+    return new Set((await readFriendBadgeDates(store, account, users)).keys());
+}
+
+// Date projection is reserved for the rank badge. Chat decorations only need a yes/no answer.
+export async function readFriendBadgeDates(store: FriendshipDateStore, account: string, users: readonly string[], now?: () => number) {
+    const friends = new Map<string, ReturnType<typeof readDate>>();
     const requested = new Set(users);
     if (!isSnowflake(account) || !users.length || users.length > maxFriendBadgeBatch || requested.size !== users.length
         || !users.every(user => isSnowflake(user) && user !== account)) return friends;
     try {
-        const rows = await store.sql<{ owner?: unknown; id?: unknown; }>(friendBadgesSql, account, JSON.stringify(users));
+        const rows = await store.sql<{ owner?: unknown; id?: unknown; since?: unknown; }>(friendBadgesSql(!!now), account, JSON.stringify(users));
         if (rows[0]?.owner !== 1 || rows[0].id !== null || rows.length > users.length + 1) return friends;
-        for (const { owner, id } of rows.slice(1)) {
-            if (owner !== 0 || !isSnowflake(id) || !requested.has(id) || friends.has(id)) return new Set<string>();
-            friends.add(id);
+        const time = now?.();
+        for (const { owner, id, since } of rows.slice(1)) {
+            if (owner !== 0 || !isSnowflake(id) || !requested.has(id) || friends.has(id)) {
+                friends.clear();
+                return friends;
+            }
+            friends.set(id, time === undefined ? undefined : readDate(since, time));
         }
-    } catch { }
+    } catch { friends.clear(); }
     return friends;
 }
 
