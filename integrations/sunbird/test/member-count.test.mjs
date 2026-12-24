@@ -88,6 +88,58 @@ function fixture({ defaults = {}, account = home, noAccountApi = false, noLatest
     };
 }
 
+test("the optional channel counter uses only the visible active guild and current owner's cache", async t => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE guilds(k TEXT PRIMARY KEY, v BLOB);");
+    const channel = "300000000000000007";
+    const padded = id => id.padStart(20, "0");
+    const put = (table, key, value) => db.prepare("INSERT OR REPLACE INTO " + table + " VALUES (?,?)").run(key, JSON.stringify(value));
+    put("meta", "me", { id: home });
+    put("channels", padded(guild) + ":" + padded(channel), { id: channel, guild_id: guild, type: 0 });
+    put("guilds", padded(guild), { properties: { id: guild }, member_count: 346 });
+    let row, unload, switchAccount;
+    let reads = 0;
+    const redraw = [];
+    registerMemberCount({
+        ui: {
+            supportsVisibleChannelDecorationContext: true,
+            currentPlace: () => ({ channelId: channel, guildId: guild, currentUserId: home }),
+            addChannelDecoration(spec) {
+                row = spec;
+                return Object.assign(() => { row = undefined; }, { update(id) { redraw.push(id); } });
+            },
+            addServerTooltip() { assert.fail(); }
+        },
+        discord: { get() { assert.fail(); } },
+        settings: { define(schema) {
+            assert.equal(schema.memberCountCurrentChannel.default, false);
+            return { memberCountToolTip: false, memberCountCurrentChannel: true };
+        } },
+        stores: { async sql(query, ...args) {
+            reads++;
+            return db.prepare(query).all(Object.fromEntries(args.map((val, i) => [String(i + 1), val])));
+        } },
+        sleep: () => new Promise(() => {}),
+        onAccountSwitch(fn) { switchAccount = fn; },
+        onUnload(fn) { unload = fn; }
+    });
+    const ctx = { channelId: channel, currentUserId: home, visible: true };
+    assert.equal(row.render({ ...ctx, visible: false }), null);
+    assert.equal(row.render({ ...ctx, currentUserId: other }), null);
+    assert.equal(reads, 0);
+    assert.equal(row.render(ctx), null);
+    await flush();
+    assert.deepEqual(redraw, [channel]);
+    assert.equal(row.render(ctx), "346 membres");
+    assert.equal(reads, 1);
+    switchAccount(other);
+    assert.equal(row.render(ctx), null);
+    unload();
+    assert.equal(row, undefined);
+});
+
 test("requires foreground proof and the native tooltip capabilities", () => {
     const noIdentity = fixture({ noAccountApi: true });
     assert.equal(noIdentity.specs.length, 0);

@@ -4,6 +4,8 @@
  */
 
 import { isSnowflake } from "./portable-settings.mjs";
+import { logCacheDocument, logScopeArgs } from "./message-log-cache-scope.mts";
+import { verifiedReplyChannel } from "./quick-reply-cache.mts";
 import { createMemberVoiceCount, type MemberVoiceCountHost } from "./member-count-voice.mts";
 
 type Tooltip = (() => void) & {
@@ -17,11 +19,12 @@ interface Host extends MemberVoiceCountHost {
             memberCountEnabled?: { type: "switch"; title: string; default: boolean; onChange(): void; };
             memberCountToolTip: { type: "switch"; title: string; default: boolean; onChange(): void; };
             memberCountVoiceActivity?: { type: "switch"; title: string; default: boolean; onChange(): void; };
-        }): { readonly memberCountEnabled?: boolean; readonly memberCountToolTip: boolean; readonly memberCountVoiceActivity?: boolean; };
+            memberCountCurrentChannel?: { type: "switch"; title: string; default: boolean; onChange(): void; };
+        }): { readonly memberCountEnabled?: boolean; readonly memberCountToolTip: boolean; readonly memberCountVoiceActivity?: boolean; readonly memberCountCurrentChannel?: boolean; };
     };
-    ui: MemberVoiceCountHost["ui"] & {
+    ui: Omit<MemberVoiceCountHost["ui"], "currentPlace"> & {
         addServerTooltip?(options: { render(context: { guildId: string; }): string | undefined; }): Tooltip;
-        currentPlace?(): { currentUserId: string | null; };
+        currentPlace?(): { currentUserId: string | null; guildId?: string | null; channelId?: string | null; };
     };
     discord?: {
         get?(path: string): Promise<{ status: number; ok: boolean; text(): string; }>;
@@ -39,6 +42,15 @@ const cacheTtl = 5 * 60_000;
 const rateLimitCooldown = 60_000;
 const maxCacheEntries = 128;
 const maxResponseLength = 1_048_576;
+const currentMembers = verifiedReplyChannel + `, server AS (
+    SELECT ${logCacheDocument} AS doc FROM guilds WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
+)
+SELECT JSON_EXTRACT(doc, '$.member_count') AS total FROM server
+WHERE COALESCE(JSON_EXTRACT(doc, '$.id'), JSON_EXTRACT(doc, '$.properties.id')) = ?4
+ AND COALESCE(JSON_EXTRACT(doc, '$.properties.id'), ?4) = ?4
+ AND COALESCE(JSON_TYPE(doc, '$.unavailable'), 'null') IN ('null','false')
+ AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null','false')
+ AND JSON_TYPE(doc, '$.member_count') = 'integer';`;
 
 function isCount(value: unknown): value is number {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -78,6 +90,11 @@ export function registerMemberCount(
     let active = true;
     let generation = 0;
     let tooltip: Tooltip | undefined;
+    const addRow = ui.supportsVisibleChannelDecorationContext && typeof host.stores?.sql === "function"
+        ? ui.addChannelDecoration?.bind(ui) : undefined;
+    let row: (() => void) & { update?(channel?: string): void; } | undefined;
+    let display: { channel: string; guild: string; owner: string; text?: string; } | undefined;
+    let revision = 0;
     let expectedAccount: string | null | undefined;
     let cacheAccount: string | null = null;
     let queued: Hover | undefined;
@@ -206,8 +223,60 @@ export function registerMemberCount(
         try { previous?.(); } catch { }
     }
 
+    function inView(state: NonNullable<typeof display>) {
+        const place = currentPlace();
+        return display === state && foregroundAccount() === state.owner
+            && place.guildId === state.guild && place.channelId === state.channel;
+    }
+
+    async function readTotal(state: NonNullable<typeof display>) {
+        const args = logScopeArgs({ accountId: state.owner, guildId: state.guild, channelId: state.channel });
+        if (!args || !inView(state)) return;
+        const result = await host.stores?.sql<{ total: unknown }>(currentMembers, ...args, state.guild.padStart(20, "0"));
+        if (!inView(state) || result?.length !== 1 || !isCount(result[0].total) || result[0].total < 1) return;
+        const total = result[0].total;
+        state.text = formatCount(total) + (total === 1 ? " membre" : " membres");
+        row?.update?.(state.channel);
+    }
+
+    // The visible channel list is the only desktop list with a scoped row callback.
+    function syncRow() {
+        row?.();
+        row = undefined;
+        display = undefined;
+        const version = ++revision;
+        if (!active || !addRow || settings.memberCountEnabled === false || !settings.memberCountCurrentChannel) return;
+        row = addRow({ side: "end", observeVisible: true, render(ctx) {
+            if (version !== revision || !ctx.visible || !isSnowflake(ctx.channelId)) return null;
+            const owner = foregroundAccount();
+            const { guildId: guild, channelId: channel } = currentPlace();
+            if (!owner || (ctx.currentUserId != null && ctx.currentUserId !== owner) || !isSnowflake(guild) || channel !== ctx.channelId) return null;
+            if (!display || !inView(display)) {
+                display = { owner, guild, channel };
+                void readTotal(display).catch(() => undefined);
+            }
+            return display.text ?? null;
+        } });
+        void (async () => {
+            let last = now();
+            let previous = currentPlace().channelId;
+            while (version === revision && row) {
+                await sleep(1000);
+                if (version !== revision || !row) break;
+                const next = currentPlace().channelId;
+                if (next !== previous || (display && (!inView(display) || now() - last >= 60_000))) {
+                    previous = next;
+                    last = now();
+                    display = undefined;
+                    row.update?.();
+                }
+            }
+        })().catch(() => undefined);
+    }
+
     function refresh() {
         if (!active) return;
+        syncRow();
         voiceCount?.refresh();
         if (!enabled()) {
             clearCache();
@@ -227,6 +296,9 @@ export function registerMemberCount(
 
     const voiceCount = createMemberVoiceCount(host, () => settings.memberCountEnabled !== false && settings.memberCountVoiceActivity === true);
     const settings = host.settings.define({
+        ...(addRow && { memberCountCurrentChannel: {
+            type: "switch" as const, title: "Effectif du serveur à côté du salon actif", default: false, onChange: refresh
+        } }),
         ...(includePluginSwitch && { memberCountEnabled: {
             type: "switch" as const, title: "Activer MemberCount", default: defaults.enabled === true, onChange: refresh
         } }),
@@ -245,11 +317,13 @@ export function registerMemberCount(
     host.onAccountSwitch(accountId => {
         expectedAccount = isSnowflake(accountId) ? accountId : null;
         cacheAccount = null;
+        syncRow();
         clearCache();
         redraw();
     });
     host.onUnload(() => {
         active = false;
+        syncRow();
         clearCache();
         unmount();
     });
