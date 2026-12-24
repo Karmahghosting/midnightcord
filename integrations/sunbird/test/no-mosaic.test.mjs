@@ -29,7 +29,7 @@ function context(count) {
 function fixture({ enabled = true, count = 5, both = false } = {}) {
     const input = context(count);
     const state = { account: actor, channel, data: structuredClone(input.message) };
-    const schema = {}, actions = [], pages = [], reads = [], signals = new Map(), switches = [], cleanups = [], notices = [];
+    const schema = {}, actions = [], pages = [], reads = [], signals = new Map(), switches = [], cleanups = [], notices = [], hooks = [];
     const host = {
         settings: { define(spec) {
             Object.assign(schema, spec);
@@ -54,7 +54,8 @@ function fixture({ enabled = true, count = 5, both = false } = {}) {
             },
             toast: text => notices.push(text)
         },
-        gateway: { messageUpdate: "update", messageDelete: "delete", messageDeleteBulk: "bulk" },
+        gateway: { messageCreate: "create", messageUpdate: "update", messageDelete: "delete", messageDeleteBulk: "bulk" },
+        hook(signal, handler) { assert.equal(signal, "create"); hooks.push(handler); },
         on(name, callback) { signals.set(name, [...(signals.get(name) ?? []), callback]); },
         onAccountSwitch(fn) { switches.push(fn); },
         onUnload(fn) { cleanups.push(fn); }
@@ -63,7 +64,8 @@ function fixture({ enabled = true, count = 5, both = false } = {}) {
     if (both) registerFixImagesQuality(host, { enabled: true });
     const page = () => pages.at(-1);
     return {
-        input, state, actions, pages, reads, notices, page,
+        input, state, actions, pages, reads, notices, page, hooks,
+        enable() { state.noMosaicEnabled = true; schema.noMosaicEnabled.onChange(); },
         images: () => page().sections.filter(row => row.type === "image"),
         buttons: () => page().sections.flatMap(row => row.buttons ?? []),
         open() { assert.equal(actions[0].visible(input), true); actions[0].onPress(input); return setImmediate(); },
@@ -73,6 +75,54 @@ function fixture({ enabled = true, count = 5, both = false } = {}) {
         unload() { cleanups.forEach(fn => fn()); }
     };
 }
+
+function gallery() {
+    return {
+        type: 12, id: 2, items: [
+            { media: { url: "attachment://first.png" }, spoiler: true, description: "Première photo" },
+            { media: { url: "attachment://second.png" } }
+        ]
+    };
+}
+
+test("native Components V2 galleries split into single rows without changing item data or interactive IDs", () => {
+    const f = fixture({ enabled: false });
+    assert.equal(f.hooks.length, 0);
+    f.enable();
+    const control = { type: 1, id: 3, components: [{ type: 2, id: 4, custom_id: "ok" }] };
+    const group = { type: 17, id: 1, spoiler: true, components: [gallery(), control] };
+    const event = { ...f.input.message, flags: 1 << 15, components: [group, { ...gallery(), id: 6 }] };
+    const original = structuredClone(event);
+    const updated = f.hooks[0].before(event);
+    assert.deepEqual(event, original);
+    const [container, third, fourth] = updated.components;
+    assert.equal(container.spoiler, true);
+    const [first, second, button] = container.components;
+    assert.deepEqual(button, control);
+    assert.deepEqual([first, second, third, fourth].map(item => item.id), [2, 5, 6, 7]);
+    assert.deepEqual([...first.items, ...second.items], gallery().items);
+    assert.deepEqual([...third.items, ...fourth.items], gallery().items);
+    assert.equal(f.hooks[0].before(updated), undefined);
+    assert.deepEqual(f.reads, []);
+    f.disable();
+    assert.equal(f.hooks[0].before(event), undefined);
+    f.enable();
+    assert.equal(f.hooks.length, 1);
+    f.unload();
+    assert.equal(f.hooks[0].before(event), undefined);
+});
+
+test("the incoming gallery hook leaves other contexts and ambiguous or oversized payloads untouched", () => {
+    const f = fixture();
+    const event = { ...f.input.message, flags: 1 << 15, components: [gallery()] };
+    const many = [gallery(), ...Array.from({ length: 39 }, () => ({ type: 10, content: "intact" }))];
+    for (const change of [
+        { channel_id: other }, { guild_id: other }, { author: { id: actor } }, { type: 4 }, { deleted: true },
+        { flags: 0 }, { flags: (1 << 15) | 64 }, { components: many }, { components: [gallery(), gallery()] },
+        { components: [{ ...gallery(), items: [null, null] }] }, { components: [{ type: 1, components: [gallery()] }] },
+        { components: [{ ...gallery(), items: Array(11).fill(gallery().items[0]) }] }
+    ]) assert.equal(f.hooks[0].before({ ...event, ...change }), undefined);
+});
 
 test("NoMosaic needs at least two visible verified images, no reads until pressed and an independent toggle", () => {
     const f = fixture({ both: true });
