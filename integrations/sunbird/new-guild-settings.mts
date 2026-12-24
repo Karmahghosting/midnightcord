@@ -7,7 +7,7 @@
 import { isSnowflake } from "./portable-settings.mjs";
 
 type SwitchKey = "newGuildSettingsEnabled" | "newGuildSettingsMute" | "newGuildSettingsEveryone"
-    | "newGuildSettingsRoles" | "newGuildSettingsHighlights" | "newGuildSettingsEvents";
+    | "newGuildSettingsRoles" | "newGuildSettingsHighlights" | "newGuildSettingsEvents" | "newGuildSettingsMobilePush";
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Level = "all" | "mentions" | "none";
 type LevelSetting = { type: "select"; title: string; default: string; options: { label: string; value: string; }[]; onChange(): void; };
@@ -21,17 +21,24 @@ type Preferences = {
     suppressHighlights: boolean;
     muteScheduledEvents: boolean;
     messageNotifications?: Level;
+    muteMobilePush?: boolean;
 };
-type Defaults = { enabled?: boolean; guild?: boolean; everyone?: boolean; role?: boolean; highlights?: boolean; events?: boolean; messages?: number; };
+type Defaults = {
+    enabled?: boolean; guild?: boolean; everyone?: boolean; role?: boolean; highlights?: boolean; events?: boolean; messages?: number;
+    mobilePush?: boolean;
+};
 
 interface Host {
-    settings: { define(schema: Record<SwitchKey, Switch> & { newGuildSettingsMessages: LevelSetting; }):
-        Readonly<Record<SwitchKey, boolean> & { newGuildSettingsMessages: string; }>; };
+    settings: { define(schema: Record<Exclude<SwitchKey, "newGuildSettingsMobilePush">, Switch>
+        & { newGuildSettingsMobilePush?: Switch; newGuildSettingsMessages: LevelSetting; }):
+        Readonly<Record<Exclude<SwitchKey, "newGuildSettingsMobilePush">, boolean>
+            & { newGuildSettingsMobilePush?: boolean; newGuildSettingsMessages: string; }>; };
     discord?: {
         foregroundUser?(): string | null;
         getForForeground?(account: string, route: string): Promise<ReadResponse>;
         applyNewGuildNotificationsForForeground?(account: string, guild: string, joinedAt: string, settings: Preferences):
             Promise<"applied" | "refused" | "unconfirmed">;
+        supportsNewGuildMobilePush?: true;
     };
     gateway?: { guildCreate?: unknown; guildJoinRequestUpdate?: unknown; };
     ui?: {
@@ -99,6 +106,7 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
     const foreground = discord.foregroundUser.bind(discord);
     const read = discord.getForForeground.bind(discord);
     const apply = discord.applyNewGuildNotificationsForForeground.bind(discord);
+    const mobilePush = discord.supportsNewGuildMobilePush === true;
     const recent = new Map<string, Join>();
     const approvals = new Map<string, number>();
     let offered: Join | undefined;
@@ -140,6 +148,7 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
         newGuildSettingsRoles: toggle("Masquer les mentions de rôle", defaults.role !== false),
         newGuildSettingsHighlights: toggle("Masquer les messages à la une", defaults.highlights !== false),
         newGuildSettingsEvents: toggle("Mettre les événements en sourdine", defaults.events !== false),
+        ...(mobilePush && { newGuildSettingsMobilePush: toggle("Couper les notifications sur mobile", defaults.mobilePush !== false) }),
         newGuildSettingsMessages: {
             type: "select", title: "Notifications de messages", options: levelOptions,
             default: Object.hasOwn(levels, String(defaults.messages)) ? String(defaults.messages) : "3",
@@ -240,6 +249,7 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
                 suppressRoles: settings.newGuildSettingsRoles,
                 suppressHighlights: settings.newGuildSettingsHighlights,
                 muteScheduledEvents: settings.newGuildSettingsEvents,
+                ...(mobilePush && typeof settings.newGuildSettingsMobilePush === "boolean" && { muteMobilePush: settings.newGuildSettingsMobilePush }),
                 ...(Object.hasOwn(levels, level) && { messageNotifications: levels[level] })
             });
             join.canReapply = result === "applied" || result === "refused";

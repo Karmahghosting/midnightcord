@@ -39,6 +39,7 @@ function fixture(options = {}) {
         },
         discord: {
             foregroundUser() { return account; },
+            ...(options.mobilePush && { supportsNewGuildMobilePush: true }),
             async getForForeground(...args) { calls.push(args); return respond(...args); },
             ...(!options.noWriter && {
                 async applyNewGuildNotificationsForForeground(...args) {
@@ -355,4 +356,26 @@ test("omits the server default level and does not retry an unconfirmed update", 
     f.unload();
     f.emit();
     assert.equal(f.calls.length, 1);
+});
+
+test("mobile push follows Classic only on a fork that accepts it", async () => {
+    const legacy = fixture();
+    assert.equal(legacy.values.newGuildSettingsMobilePush, undefined);
+    legacy.when(start + 1_000);
+    legacy.emit();
+    await flush();
+    assert.equal("muteMobilePush" in legacy.writes[0][3], false);
+
+    const f = fixture({ mobilePush: true });
+    assert.equal(f.values.newGuildSettingsMobilePush, true);
+    f.set("newGuildSettingsMobilePush", false);
+    f.when(start + 1_000);
+    f.emit();
+    await flush();
+    assert.equal(f.writes[0][3].muteMobilePush, false);
+    const muted = fixture({ mobilePush: true, defaults: { enabled: true, mobilePush: true } });
+    muted.when(start + 1_000);
+    muted.emit();
+    await flush();
+    assert.equal(muted.writes[0][3].muteMobilePush, true);
 });

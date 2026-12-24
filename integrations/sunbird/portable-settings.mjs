@@ -542,6 +542,7 @@ export const portableSettingFields = [
     { plugin: "NewGuildSettings", option: "role", key: "newGuildSettingsRoles" },
     { plugin: "NewGuildSettings", option: "highlights", key: "newGuildSettingsHighlights" },
     { plugin: "NewGuildSettings", option: "events", key: "newGuildSettingsEvents" },
+    { plugin: "NewGuildSettings", option: "mobilePush", key: "newGuildSettingsMobilePush" },
     { plugin: "NewGuildSettings", option: "messages", key: "newGuildSettingsMessages",
         validateNumber: value => [0, 1, 2, 3].includes(value), nativeNumericSelect: true },
     { plugin: "KeywordNotify", option: "ignoreBots", key: "keywordNotifyIgnoreBots" },
