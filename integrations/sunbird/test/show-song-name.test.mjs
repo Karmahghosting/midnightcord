@@ -18,7 +18,8 @@ function fixture(enabled = true) {
         renders[key] = render;
         return Object.assign(() => { delete renders[key]; }, { update(id) { draws.push([key, id]); } });
     };
-    ui.currentPlace = () => ({ currentUserId: account, guildId: guild });
+    const place = { currentUserId: account, guildId: guild };
+    ui.currentPlace = () => place;
     ui.addMemberDecoration = mount("list");
     ui.addProfileSection = mount("profile");
     const plugin = registerShowSongName({
@@ -29,19 +30,51 @@ function fixture(enabled = true) {
             values.showSongNameEnabled = schema.default;
             return values;
         } },
-        gateway: { presenceUpdate: "presence", ready: "ready" },
+        gateway: { presenceUpdate: "presence", ready: "ready", guildMemberListUpdate: "members", readySupplemental: "supplemental" },
         hook(key, { after }) { hooks[key] = after; },
         onAccountSwitch(fn) { switchTo = fn; },
         onUnload(fn) { unload = fn; }
     }, { enabled }, () => time);
     plugin.refresh();
     return {
-        hooks, renders, draws, waits, switchTo, unload,
+        hooks, renders, draws, waits, switchTo, unload, place,
         change(value) { values.showSongNameEnabled = value; schema.onChange(); },
         foreground(id) { foreground = id; },
         async expire() { time = 20000; waits.shift()(); await Promise.resolve(); }
     };
 }
+
+test("initial Spotify titles follow the active guild and disappear on a new member snapshot", () => {
+    const f = fixture();
+    const ready = { user: { id: account }, guilds: [{ id: guild, presences: [event] }] };
+    f.hooks.ready({ ...ready, user: { id: userId } }, true);
+    assert.equal(f.renders.list({ userId }), null);
+    f.hooks.ready(ready, true);
+    assert.equal(f.renders.list({ userId }), "♫ Orbit");
+    f.place.guildId = userId;
+    assert.equal(f.renders.list({ userId }), null);
+    f.place.guildId = guild;
+    const member = { user: { id: userId }, presence: { status: "online", activities: [] } };
+    f.hooks.members({ guild_id: guild, ops: [{ op: "UPDATE", item: { member } }] }, true);
+    assert.equal(f.renders.list({ userId }), null);
+});
+
+test("supplemental Spotify rows are bounded, scoped to READY and share one expiry timer", async () => {
+    const f = fixture();
+    const another = "423456789012345678";
+    const track = { status: "online", activities: [song] };
+    const merged = { guilds: [[{ ...track, user_id: userId }, { ...track, user_id: another }]] };
+    f.hooks.ready({ user: { id: account }, guilds: [{ id: guild }] }, true);
+    f.hooks.supplemental({ merged_presences: merged }, true);
+    assert.equal(f.renders.list({ userId }), "♫ Orbit");
+    assert.equal(f.renders.list({ userId: another }), "♫ Orbit");
+    assert.equal(f.waits.length, 1);
+    await f.expire();
+    assert.equal(f.renders.list({ userId }), null);
+    assert.equal(f.renders.list({ userId: another }), null);
+    f.hooks.presence({ ...event, activities: [{ ...song, details: "x".repeat(1025), timestamps: undefined }] }, true);
+    assert.equal(f.renders.list({ userId }), null);
+});
 
 test("Shows the track locally without modifying the artist, ignores unrelated applications", () => {
     const f = fixture();

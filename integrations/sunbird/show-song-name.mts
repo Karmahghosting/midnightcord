@@ -4,8 +4,9 @@
  */
 
 import { isSnowflake } from "./portable-settings.mjs";
+import { registerPresenceSnapshots } from "./presence-snapshots.mts";
 
-type Song = { title: string; until: number; };
+type Song = { title: string; until: number; guild?: string | null; };
 type Handle = { (): void; update?(user?: string): void; };
 type User = { userId: string; currentUserId?: string | null; };
 type Presence = {
@@ -36,14 +37,14 @@ interface Host {
 
 function playing(presence: Presence, now: number): Song | undefined {
     if (!["online", "idle", "dnd"].includes(presence.status ?? "") || !Array.isArray(presence.activities)) return;
-    for (const activity of presence.activities) {
-        if (activity?.type !== 2 || activity.name !== "Spotify" || typeof activity.details !== "string") continue;
+    for (const activity of presence.activities.slice(0, 16)) {
+        if (activity?.type !== 2 || activity.name !== "Spotify" || typeof activity.details !== "string" || activity.details.length > 1024) continue;
         const title = activity.details.replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, " ").trim();
         if (!title) continue;
         const { start, end } = activity.timestamps ?? {};
         if (start != null && (!Number.isSafeInteger(start) || start > now + 30_000)) continue;
         if (end != null && (!Number.isSafeInteger(end) || end <= now || (start != null && end <= start))) continue;
-        return { title: Array.from(title).slice(0, 100).join(""), until: Math.min(end ?? now + 300_000, now + 3_600_000) };
+        return { title: Array.from(title).slice(0, 100).join(""), until: Math.min(end ?? now + 300_000, now + 3_600_000), guild: presence.guild_id };
     }
 }
 
@@ -59,6 +60,7 @@ export function registerShowSongName(host: Host, defaults: { enabled?: boolean; 
     let profile: Handle | undefined;
     let live = true;
     let waiting = false;
+    let discardSnapshot: (() => void) | undefined;
     const settings = host.settings.define({
         showSongNameEnabled: { type: "switch", title: "Activer ShowSongName", default: defaults.enabled === true, onChange: refresh }
     });
@@ -76,13 +78,14 @@ export function registerShowSongName(host: Host, defaults: { enabled?: boolean; 
         const here = place();
         if (!here || owner !== here.id || (currentUserId != null && currentUserId !== owner)) return null;
         const song = cache.get(userId);
-        return song && song.until > now() ? "♫ " + song.title : null;
+        return song && (!song.guild || song.guild === here.guild) && song.until > now() ? "♫ " + song.title : null;
     }
     function update(id?: string) {
         list?.update?.(id);
         profile?.update?.(id);
     }
     function clear() {
+        discardSnapshot?.();
         cache.clear();
         owner = undefined;
         update();
@@ -114,32 +117,42 @@ export function registerShowSongName(host: Host, defaults: { enabled?: boolean; 
             list = profile = undefined;
         }
     }
-    host.hook(gateway.presenceUpdate, {
-        after(event, ok) {
+    function receive(here: { id: string; }, rows: Presence[]) {
+        if (owner !== here.id) {
+            if (owner) clear();
+            owner = here.id;
+        }
+        const time = now();
+        let changed = false;
+        for (const event of rows) {
             const id = event?.user?.id;
-            if (!list || !ok || !isSnowflake(id)) return;
-            const here = place();
-            if (!here || (event.guild_id != null && (!isSnowflake(event.guild_id) || event.guild_id !== here.guild))) return;
-            if (owner !== here.id) {
-                if (owner) clear();
-                owner = here.id;
-            }
-            const song = playing(event, now());
+            if (!isSnowflake(id)) continue;
+            const song = playing(event, time);
             if (!song) {
-                if (cache.delete(id)) update(id);
-                return;
+                if (cache.delete(id)) changed = true;
+                continue;
             }
             if (!cache.has(id) && cache.size >= 1024) {
                 const oldest = cache.keys().next().value;
-                if (oldest) { cache.delete(oldest); update(oldest); }
+                if (oldest) { cache.delete(oldest); if (rows.length === 1) update(oldest); }
             }
             const previous = cache.get(id);
             cache.set(id, song);
-            if (previous?.title !== song.title) update(id);
-            void expire();
+            if (previous?.title !== song.title || previous.guild !== song.guild || previous.until <= time) changed = true;
+        }
+        if (changed) update(rows.length === 1 ? rows[0].user?.id : undefined);
+        if (cache.size && !waiting) void expire();
+    }
+    host.hook(gateway.presenceUpdate, {
+        after(event, ok) {
+            if (!list || ok !== true || !isSnowflake(event?.user?.id)) return;
+            const here = place();
+            if (!here || (event.guild_id != null && (!isSnowflake(event.guild_id) || event.guild_id !== here.guild))) return;
+            receive(here, [event]);
         }
     });
-    if (gateway.ready != null) host.hook(gateway.ready, { after(_, ok) { if (live && ok) clear(); } });
+    discardSnapshot = registerPresenceSnapshots<Presence>(gateway, host.hook.bind(host),
+        () => list ? place() : undefined, clear, receive);
     host.onAccountSwitch(id => { selected = id; clear(); });
     host.onUnload(() => { live = false; refresh(); });
     return { title: "ShowSongName", description: "Affiche le titre Spotify à côté du nom des membres et dans leur profil.", refresh };
