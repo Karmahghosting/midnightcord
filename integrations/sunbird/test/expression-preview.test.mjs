@@ -216,6 +216,7 @@ function cloneFixture(t, { format = "png", available = true, reader, create, onR
                     return create?.() ?? { status: "created", emoji: { id: hidden, name, animated: format === "gif" } };
                 } })
             };
+            media.configure?.(host);
         }
     });
     const content = format === "gif" ? "<a:visible:" + emoji + ">" : "<:visible:" + emoji + ">";
@@ -269,6 +270,7 @@ function stickerCloneFixture(t, { format = "png", reader, onRead, create, ...med
                     return create?.() ?? { status: "created", sticker: { id: hidden, name: request.name, format } };
                 }
             };
+            media.configure?.(host);
         }
     });
     const selected = context({ ...fields, ...(media.persistedGuild === null && { guild_id: null }) });
@@ -286,6 +288,114 @@ function stickerCloneFixture(t, { format = "png", reader, onRead, create, ...med
         }
     };
 }
+
+const source = { target: "guild", currentUserId: account, id: "912345678901234567", guildId: "912345678901234567" };
+function serverFixture(t, kind = "emoji") {
+    let menu;
+    const calls = [];
+    const state = { allowed: true, rows: [] };
+    const create = kind === "emoji" ? cloneFixture : stickerCloneFixture;
+    const f = create(t, {
+        configure(host) {
+            host.ui.addMenuAction = action => { menu = action; return () => { menu = undefined; }; };
+            const read = host.discord.getForForeground;
+            const path = `/guilds/${source.id}/${kind}s`;
+            host.discord.canReadForForeground = target => state.allowed && path === target;
+            host.discord.getForForeground = async (id, target) => {
+                if (target !== path) return read(id, target);
+                calls.push([id, target]);
+                return { status: 200, text: () => JSON.stringify(state.rows) };
+            };
+        }
+    });
+    state.rows.push(kind === "emoji" ? { id: emoji, name: "visible", animated: false }
+        : { ...f.sticker, guild_id: source.id });
+    return {
+        ...f, calls, state,
+        get menu() { return menu; },
+        async browse() {
+            assert.equal(menu.visible(source), true);
+            menu.onPress(source);
+            await setImmediate();
+        }
+    };
+}
+
+test("the source server picker reuses the explicit clone confirmation in the active destination", async t => {
+    const f = serverFixture(t);
+    assert.equal(f.menu.visible({ ...source, id: guild, guildId: guild }), false);
+    assert.equal(f.menu.visible({ ...source, currentUserId: other }), false);
+    assert.equal(f.menu.visible({ ...source, guildId: guild }), false);
+    assert.deepEqual(f.calls, []);
+    await f.browse();
+    assert.deepEqual(f.calls, [[account, `/guilds/${source.id}/emojis`]]);
+    assert.deepEqual(f.reads, []);
+    assert.deepEqual(f.fetched, []);
+    assert.equal(f.last().title, "Expressions du serveur source");
+    f.click(cloneLabel);
+    await setImmediate();
+    assert.match(f.last().sections[0].text, new RegExp(guild));
+    f.name("New_emoji");
+    assert.deepEqual(f.writes, []);
+    f.click(createLabel);
+    await setImmediate();
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.writes[0].guild, guild);
+    assert.equal(f.writes[0].name, "New_emoji");
+    assert.equal(f.notices.at(-1), "Émoji ajouté au serveur.");
+    f.unload();
+    assert.equal(f.menu, undefined);
+});
+
+test("the server picker filters a long list locally and ignores input from a previous page", async t => {
+    const f = serverFixture(t);
+    for (let i = 0; i < 12; i++) f.state.rows.push({ name: "test_" + i, id: String(BigInt(emoji) + 1n + BigInt(i)) });
+    await f.browse();
+    const search = f.last().sections.find(row => row.type === "input");
+    search.onSubmit("VISIBLE");
+    search.onSubmit("test");
+    assert.deepEqual(f.labels(f.last()), [":visible: · WebP"]);
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.fetched, []);
+    assert.deepEqual(f.writes, []);
+});
+
+test("server stickers must belong to the selected source and pass a fresh metadata check", async t => {
+    const f = serverFixture(t, "sticker");
+    f.state.rows.push({ ...f.sticker, id: other, guild_id: guild });
+    await f.browse();
+    assert.deepEqual(f.calls, [[account, `/guilds/${source.id}/stickers`]]);
+    f.click(cloneLabel);
+    await setImmediate();
+    f.editName("Sticker local");
+    assert.deepEqual(f.writes, []);
+    f.click("Ajouter le sticker");
+    await setImmediate();
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.writes[0].guild, guild);
+    assert.equal(f.writes[0].name, "Sticker local");
+});
+
+test("no clone can outlive a removed source, account change, permission loss or destination change", async t => {
+    for (const change of ["switch", "removed", "permission", "move", "renamed", "unload"]) {
+        const f = serverFixture(t);
+        await f.browse();
+        f.click(cloneLabel);
+        await setImmediate();
+        f.name("New_emoji");
+        const confirm = f.last();
+        if (change === "switch") { f.switchTo(other); f.switchTo(account); }
+        if (change === "removed") f.state.rows.length = 0;
+        if (change === "renamed") f.state.rows[0].name = "replaced";
+        if (change === "permission") f.state.allowed = false;
+        if (change === "move") f.place.guildId = other;
+        if (change === "unload") f.unload();
+        f.click(createLabel, confirm);
+        await setImmediate();
+        assert.deepEqual(f.writes, []);
+        assert.deepEqual(f.fetched, []);
+    }
+});
 
 test("requires native settings context and explicit selected-message and preview clicks", () => {
     const f = fixture();

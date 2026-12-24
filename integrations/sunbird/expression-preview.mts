@@ -12,6 +12,7 @@ import {
 } from "./expression-preview-media.mts";
 import { type MessageLogStores, nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
+import { type GuildAction, type GuildMenu, selectedGuild, serverEmojis } from "./server-emojis.mts";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mts";
 import { customEmojiMarkdown, visibleCustomEmojis } from "./visible-expression-markup.mts";
 
@@ -26,7 +27,10 @@ type Expression = {
     id: string; name: string; kind: "emoji" | "sticker"; format: string; media: ExpressionMedia; url: string; markdown?: string;
     stickerSource?: Pick<StickerMetadata, "name" | "format">;
 };
-type Selection = { messageId: string; place: Place; items: readonly Expression[]; expiresAt: number; };
+type Source = { guild: string; kind: Expression["kind"]; place: Place; query?: string; };
+type Selection = { place: Place; items: readonly Expression[]; expiresAt: number; } & (
+    { messageId: string; source?: never; } | { messageId?: never; source: Source; }
+);
 type CloneScope = GuildExpressionScope & { channelId: string; };
 type ClonePlan = { picked: Expression; scope: CloneScope; authority: GuildExpressionAuthority; sticker?: StickerMetadata; };
 type MessageChange = { id?: unknown; ids?: unknown; channel_id?: unknown; };
@@ -39,13 +43,14 @@ type FileResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unava
 
 interface Host {
     stores?: MessageLogStores;
-    discord?: GuildExpressionDiscord;
+    discord?: GuildExpressionDiscord & { canReadForForeground?(path: string): boolean; };
     fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
     settings: { define(schema: {
         expressionPreviewEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
     }): { readonly expressionPreviewEnabled: boolean; }; };
     ui: {
         currentPlace?(): Place;
+        addMenuAction?(options: GuildAction): (() => void);
         addMessageAction?(options: { label: string; visible(ctx: Context): boolean; onPress(ctx: Context): void; }): (() => void) | void;
         supportsRevocablePageOnClose?: true;
         supportsRevocablePageInput?: true;
@@ -140,6 +145,11 @@ function samePlace(before: Place, after: Place | undefined) {
     return before.currentUserId === after?.currentUserId && before.channelId === after?.channelId && before.guildId === after?.guildId;
 }
 
+function missing(selection: Selection) {
+    return selection.source ? "Cette expression n’est plus disponible dans le serveur source."
+        : "Cette expression n’est plus disponible dans le message affiché.";
+}
+
 function assetUrl(item: Expression) {
     if (item.kind !== "emoji") return item.url;
     return `https://cdn.discordapp.com/emojis/${item.id}.webp?size=128${item.media === "animated-webp" ? "&animated=true" : ""}`;
@@ -171,6 +181,8 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
     let account: string | null | undefined;
     let active = true;
     let current: Selection | undefined;
+    const offered = new Map<Expression["kind"], Source>();
+    let loading: Source | undefined;
     let shown: Page | undefined;
     let view: object | undefined;
     let mediaPending = false;
@@ -211,6 +223,8 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
 
     function invalidate() {
         current = undefined;
+        offered.clear();
+        loading = undefined;
         closePage();
     }
 
@@ -233,9 +247,79 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         }
     }
 
+    function sourceFor(context: GuildMenu, kind: Expression["kind"]): Source | undefined {
+        const place = selectedPlace();
+        if (!place?.guildId || !place.currentUserId) return;
+        const guild = selectedGuild(context, place.currentUserId);
+        if (!guild || place.guildId === guild) return;
+        const source = { place, guild, kind };
+        if (canReadSource(source)) return source;
+    }
+
+    function canReadSource(source: Source) {
+        try {
+            return samePlace(source.place, selectedPlace())
+                && discord?.canReadForForeground?.(`/guilds/${source.guild}/${source.kind}s`) === true;
+        } catch { return false; }
+    }
+
+    async function readSource(source: Source, validPage: () => boolean) {
+        const { place: { currentUserId: owner }, guild, kind } = source;
+        const live = () => validPage() && canReadSource(source);
+        if (!clone || !owner || !live()) return;
+        const items: Expression[] = [];
+        if (kind === "emoji") {
+            const rows = await serverEmojis(clone.read, owner, guild, live);
+            if (!rows || !live()) return;
+            for (const row of rows) {
+                const item = emoji(row.id, row.name, row.animated);
+                if (item) items.push(item);
+            }
+        } else {
+            const response = await clone.read(owner, `/guilds/${guild}/stickers`);
+            if (!live() || response.status !== 200) return;
+            const text = response.text();
+            if (typeof text !== "string" || text.length > 524_288) return;
+            const rows: unknown = JSON.parse(text);
+            if (!Array.isArray(rows) || rows.length > 512) return;
+            const ids = new Set<string>();
+            for (const row of rows) {
+                if (!row || !isSnowflake(row.id) || ids.has(row.id)) return;
+                ids.add(row.id);
+                if (row.guild_id !== guild || row.type !== 2 || row.available === false) continue;
+                const item = sticker(row);
+                if (item?.stickerSource) items.push(item);
+            }
+        }
+        return items;
+    }
+
+    async function browse(source: Source) {
+        if (loading || clonePending || mediaPending) return;
+        invalidate();
+        loading = source;
+        const live = () => loading === source && canReadSource(source);
+        try {
+            const items = await readSource(source, live);
+            if (!live()) return;
+            if (!items?.length) return notice(items ? "Aucune expression disponible." : "Liste des expressions indisponible.");
+            const selection: Selection = { source, items, place: source.place, expiresAt: Date.now() + lifetimeMs };
+            current = selection;
+            display(selection, 0, items.length === 1 ? items[0] : undefined);
+            void watch(selection);
+        } catch {
+            if (live()) notice("Impossible de lire les expressions du serveur.");
+        } finally { if (loading === source) loading = undefined; }
+    }
+
     async function matchesLatest(selection: Selection, picked: Expression, currentView: () => boolean) {
         const { currentUserId: accountId, channelId, guildId = null } = selection.place;
         if (!currentView() || !cache || !accountId || !channelId) return false;
+        if (selection.source) {
+            const rows = await readSource(selection.source, currentView);
+            return currentView() && rows?.some(item => item.id === picked.id && item.media === picked.media
+                && item.name === picked.name && item.url === picked.url && item.stickerSource?.name === picked.stickerSource?.name) === true;
+        }
         const raw = await readCachedExpressionMessage(cache, { accountId, channelId, guildId }, selection.messageId);
         if (!currentView()) return false;
         const message = record(raw);
@@ -253,7 +337,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         let bytes: Uint8Array | undefined;
         try {
             if (!await matchesLatest(selection, picked, currentView)) {
-                if (currentView()) notice("Cette expression n’est plus disponible dans le message affiché.");
+                if (currentView()) notice(missing(selection));
                 return;
             }
             if (!currentView()) return;
@@ -272,7 +356,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
                 return;
             }
             if (!await matchesLatest(selection, picked, currentView)) {
-                if (currentView()) notice("Cette expression n’est plus disponible dans le message affiché.");
+                if (currentView()) notice(missing(selection));
                 return;
             }
             if (!currentView()) return;
@@ -324,7 +408,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         clonePending = true;
         try {
             if (!await matchesLatest(selection, picked, currentView)) {
-                if (currentView()) notice("Cette expression n’est plus disponible dans le message affiché.");
+                if (currentView()) notice(missing(selection));
                 return;
             }
             const authority = await readGuildExpressionAuthority(clone.read, scope, currentView);
@@ -401,7 +485,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
             : "Discord n’a pas confirmé la création. Vérifie les émojis du serveur avant de réessayer.");
         try {
             if (!await matchesLatest(selection, picked, currentView)) {
-                if (currentView()) notice("Cette expression n’est plus disponible dans le message affiché.");
+                if (currentView()) notice(missing(selection));
                 return;
             }
             if (!currentView()) return;
@@ -428,7 +512,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
                 return notice("Le serveur ou tes droits ont changé. Rouvre le message pour vérifier la destination.");
             }
             if (!await matchesLatest(selection, picked, currentView)) {
-                if (currentView()) notice("Cette expression n’est plus disponible dans le message affiché.");
+                if (currentView()) notice(missing(selection));
                 return;
             }
             if (!currentView()) return;
@@ -465,7 +549,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
     }
 
     function display(selection: Selection, page: number, picked?: Expression, showImage = false) {
-        const opened = present(selection, title, ticket => {
+        const opened = present(selection, selection.source ? "Expressions du serveur source" : title, ticket => {
             const sections: Section[] = [];
             const button = (label: string, press: () => void) => viewButton(selection, ticket, label, press);
             const label = (item: Expression) => item.kind === "emoji" ? `:${item.name}:` : item.name;
@@ -484,9 +568,25 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
                 if (selection.items.length > 1) actions.push(button("Autres expressions", () => display(selection, page)));
                 sections.push({ type: "buttons", buttons: actions });
             } else {
-                const last = Math.ceil(selection.items.length / pageSize) - 1;
+                let results = selection.items;
+                const source = selection.source;
+                if (source && results.length > pageSize) {
+                    const query = source.query ?? "";
+                    sections.push({
+                        type: "input", label: "Chercher par nom ou identifiant", initial: query, maxLength: 64,
+                        onSubmit(text) {
+                            if (ticket !== view || !valid(selection) || typeof text !== "string" || text.length > 64
+                                || /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(text)) return;
+                            source.query = text.trim().toLowerCase();
+                            display(selection, 0);
+                        }
+                    });
+                    if (query) results = results.filter(item => item.name.toLowerCase().includes(query) || item.id === query);
+                    if (!results.length) sections.push({ type: "text", text: "Aucune expression ne correspond." });
+                }
+                const last = Math.ceil(results.length / pageSize) - 1;
                 const start = page * pageSize;
-                const items = selection.items.slice(start, start + pageSize);
+                const items = results.slice(start, start + pageSize);
                 if (last > 0) sections.push({ type: "text", text: `Page ${page + 1} sur ${last + 1}` });
                 for (const item of items) {
                     sections.push({ type: "buttons", buttons: [button(`${label(item)} · ${item.format}`, () => display(selection, page, item))] });
@@ -504,6 +604,27 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         }
     }
 
+    function registerServerAction(kind: Expression["kind"]) {
+        if (!clone || !discord?.canReadForForeground || !(kind === "emoji" ? clone.createEmoji : clone.createSticker)) return;
+        return ui.addMenuAction?.({
+            target: "guild",
+            label: kind === "emoji" ? "Choisir un émoji à cloner" : "Choisir un sticker à cloner",
+            visible(context) {
+                const source = sourceFor(context, kind);
+                if (source) offered.set(kind, source);
+                else offered.delete(kind);
+                return !!source;
+            },
+            onPress(context) {
+                const before = offered.get(kind);
+                offered.delete(kind);
+                const after = sourceFor(context, kind);
+                if (before && after && before.guild === after.guild && samePlace(before.place, after.place)) void browse(after);
+            }
+        });
+    }
+    const removeEmoji = registerServerAction("emoji");
+    const removeSticker = registerServerAction("sticker");
     const removeAction = ui.addMessageAction({
         label: title,
         visible: context => Boolean(getSelection(context)),
@@ -520,7 +641,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         if (signal == null) continue;
         try {
             host.on?.(signal, (change, accepted) => {
-                if (accepted === false || !current || change?.channel_id !== current.place.channelId) return;
+                if (accepted === false || !current?.messageId || change?.channel_id !== current.place.channelId) return;
                 if (change.id === current.messageId || (Array.isArray(change.ids) && change.ids.includes(current.messageId))) invalidate();
             });
         } catch { }
@@ -533,6 +654,8 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         active = false;
         invalidate();
         removeAction?.();
+        removeEmoji?.();
+        removeSticker?.();
     });
 
     return { title, description: "Consulte les émojis personnalisés et stickers visibles depuis le menu d’un message." };
