@@ -567,7 +567,7 @@ Le composant optionnel *dist/sunbird/Midnightcord-MoreQuickReactions.wasm* règl
 
 Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les alias Unicode de **FavEmojiFirst** dans l’autocomplétion du composeur. Dans les réglages du composant, **Gérer les alias d’émojis** permet d’ajouter, de consulter et de retirer ceux de ton compte. Les commandes `/midnightcord-emoji-alias ajouter`, `lister` et `retirer` restent disponibles. Tape `:` suivi du nom pour choisir un émoji à insérer dans le brouillon. [Compilation et utilisation](./emoji-aliases/README.md)
 
-**SpotifyShareCommands** ajoute *Partager mon écoute Spotify* au composeur et à Backpack. Choisis le morceau, l’album ou le premier artiste pour insérer son lien dans le brouillon. Discord doit signaler une écoute en cours sur ton compte avec un horodatage et les identifiants correspondants. Seuls les choix disponibles apparaissent. L’écoute reste en mémoire et l’envoi reste manuel.
+**SpotifyShareCommands** ajoute *Partager mon écoute Spotify* au composeur et à Backpack. Choisis le morceau, l’album ou le premier artiste pour insérer son lien dans le brouillon. Sur les versions compatibles, valider la commande `/track`, `/album` ou `/artist` partage directement le lien avec un message facultatif. Les noms de commande déjà utilisés sont conservés. Discord doit signaler une écoute en cours sur ton compte avec un horodatage et les identifiants correspondants. L’écoute reste en mémoire.
 
 **ShowSongName** affiche le titre Spotify à côté du nom des membres et dans leur profil dès que Discord envoie une présence. La ligne native avec l’artiste reste intacte. Les titres expirent localement et sont effacés au changement de compte.
 

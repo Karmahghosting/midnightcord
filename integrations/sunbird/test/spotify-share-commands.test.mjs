@@ -19,7 +19,7 @@ const activity = {
     metadata: { type: "track", album_id: album, artist_ids: [artist, "C".repeat(22)] }
 };
 
-function fixture({ enabled = true, insert = async () => true, without, gateway = {
+function fixture({ enabled = true, insert = async () => true, without, commands, gateway = {
     presenceUpdate: "presence", ready: "ready", sessionsReplace: "sessions"
 } } = {}) {
     const place = { currentUserId: accountId, channelId };
@@ -27,6 +27,7 @@ function fixture({ enabled = true, insert = async () => true, without, gateway =
     const hooks = new Map(), composer = new Set(), pages = [], drafts = [], notices = [];
     let schema, unload, switchAccount;
     const host = {
+        commands,
         gateway,
         hook(signal, handler) { hooks.set(signal, handler.after); },
         settings: { define(options) {
@@ -70,6 +71,61 @@ function fixture({ enabled = true, insert = async () => true, without, gateway =
         unload() { unload(); }
     };
 }
+
+function commandHost() {
+    const entries = new Map();
+    return {
+        entries,
+        list: () => [...entries.values()],
+        register(spec) {
+            assert.ok(!entries.has(spec.name));
+            entries.set(spec.name, spec);
+            return () => entries.delete(spec.name);
+        }
+    };
+}
+
+test("settings install the three Classic shortcuts without replacing another command or sending twice", () => {
+    const commands = commandHost();
+    const f = fixture({ commands, enabled: false });
+    assert.equal(commands.entries.size, 0);
+    f.setEnabled(true);
+    f.module.refresh();
+    f.presence();
+    for (const [kind, id] of Object.entries({ track, album, artist })) {
+        const cmd = commands.entries.get(kind);
+        assert.equal(cmd.execute("", f.place), "https://open.spotify.com/" + kind + "/" + id);
+        assert.equal(cmd.execute("raw", { ...f.place, options: { message: " À écouter " } }),
+            "À écouter https://open.spotify.com/" + kind + "/" + id);
+    }
+    assert.equal(f.drafts.length, 0);
+    const stale = commands.entries.get("track");
+    f.setEnabled(false);
+    assert.equal(commands.entries.size, 0);
+    commands.register({ name: "album" });
+    f.setEnabled(true);
+    f.presence();
+    assert.equal(stale.execute("", f.place), undefined);
+    f.unload();
+    assert.deepEqual([...commands.entries.keys()], ["album"]);
+});
+
+test("shortcuts fail closed on stale accounts, channels, incomplete metadata and invalid text", () => {
+    const commands = commandHost();
+    const f = fixture({ commands });
+    const execute = commands.entries.get("album").execute;
+    f.presence([{ ...activity, metadata: undefined }]);
+    assert.equal(execute("", f.place), undefined);
+    f.presence();
+    for (const ctx of [{}, { ...f.place, channelId: otherChannel }, { ...f.place, currentUserId: otherAccount },
+        ...[null, 1, "a\nb", "a".repeat(1001)].map(message => ({ ...f.place, options: { message } }))])
+        assert.equal(execute("", ctx), undefined);
+    f.state.now += 2000;
+    assert.equal(execute("", f.place), undefined);
+    f.state.now = now;
+    f.switchTo(otherAccount);
+    assert.equal(execute("", f.place), undefined);
+});
 
 test("SpotifyShareCommands requires the native draft API, safe pages and a playback source, and ignores events until enabled", () => {
     assert.equal(fixture({ without: "insertComposerForForeground" }).schema, undefined);

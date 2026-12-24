@@ -21,8 +21,18 @@ type Activity = {
 type Session = { session_id?: string; activities?: Activity[]; status?: string; };
 type Presence = Session & { user?: { id?: string; }; sessions?: Session[]; };
 type Song = { accountId: string; track: string; album?: string; artist?: string; end: number; title: string; };
+type LinkKind = "track" | "album" | "artist";
+type CommandContext = Place & { options?: { message?: unknown; }; };
 
 interface Host {
+    commands?: {
+        list(): { name: string; }[];
+        register(command: {
+            name: string; description: string;
+            options: { name: string; type: "text"; description: string; maxLength: number; }[];
+            execute(args: string, context: CommandContext): string | void;
+        }): () => void;
+    };
     settings: { define(schema: {
         spotifyShareCommandsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
         spotifyShareCommandsOpen: { type: "button"; title: string; onPress(): void; };
@@ -50,6 +60,15 @@ interface Host {
 }
 
 const label = "Partager mon écoute Spotify";
+const links = { track: "le morceau", album: "l’album", artist: "le premier artiste" } as const;
+function shareText(kind: LinkKind, id: string, message = "") {
+    const url = "https://open.spotify.com/" + kind + "/" + id;
+    return message.trim() ? message.trim() + " " + url : url;
+}
+
+function validMessage(value: unknown): value is string {
+    return typeof value === "string" && value.length <= 1000 && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(value);
+}
 const icon = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13M9 9l12-2"/><ellipse cx="6" cy="18" rx="3" ry="2.5"/><ellipse cx="18" cy="16" rx="3" ry="2.5"/></svg>';
 
 function spotifyId(value: unknown) {
@@ -100,6 +119,7 @@ export function registerSpotifyShareCommands(host: Host, preferences: { enabled?
     let song: Song | undefined;
     let view: View | undefined;
     let removeButton: (() => void) | undefined;
+    const shortcuts = new Map<LinkKind, () => void>();
     const settings = host.settings.define({
         spotifyShareCommandsEnabled: {
             type: "switch", title: "Activer SpotifyShareCommands", default: preferences.enabled === true, onChange: refresh
@@ -197,8 +217,7 @@ export function registerSpotifyShareCommands(host: Host, preferences: { enabled?
                 if (view !== next) return;
                 const message = next.message;
                 close();
-                const url = "https://open.spotify.com/" + kind + "/" + id;
-                void write(target, current, message ? message + " " + url : url);
+                void write(target, current, shareText(kind, id, message));
             } });
         };
         choice("Morceau", "track", current.track);
@@ -209,7 +228,7 @@ export function registerSpotifyShareCommands(host: Host, preferences: { enabled?
             onSubmit(text) {
                 if (view !== next || current !== song || current.end <= now()
                     || !scope({ currentUserId: target.accountId, channelId: target.channelId })) return;
-                if (typeof text !== "string" || text.length > 1000 || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(text))
+                if (!validMessage(text))
                     return notice("Utilise une seule ligne de 1 000 caractères maximum.");
                 next.message = text.trim();
                 notice(next.message ? "Message prêt. Choisis le lien à insérer." : "Message retiré.");
@@ -238,15 +257,49 @@ export function registerSpotifyShareCommands(host: Host, preferences: { enabled?
         try { inserted = await insert({ ...target, text }); } catch { }
         if (!inserted && valid()) notice("Impossible d’insérer le lien dans le brouillon de ce salon.");
     }
+    // A submitted slash command is an explicit send. Let the host handle the
+    // original reply target. The Backpack and composer buttons remain draft-only.
+    function installShortcuts() {
+        const api = host.commands;
+        if (!api?.list || !api.register) return;
+        let taken: Set<string>;
+        try { taken = new Set(api.list().map(command => command.name)); } catch { return; }
+        for (const kind of Object.keys(links) as LinkKind[]) {
+            if (taken.has(kind) || shortcuts.has(kind)) continue;
+            try {
+                const remove = api.register({
+                    name: kind, description: "Partager " + links[kind] + " de mon écoute Spotify",
+                    options: [{ name: "message", type: "text", description: "Texte avant le lien", maxLength: 1000 }],
+                    execute(_args, context) {
+                        if (!enabled() || shortcuts.get(kind) !== remove || !isSnowflake(context?.channelId)) return;
+                        const target = scope(context);
+                        if (!target) return;
+                        const current = song;
+                        const id = current?.[kind];
+                        if (!current || current.accountId !== target.accountId || current.end <= now() || !id)
+                            return notice("Lien indisponible pour cette écoute Spotify.");
+                        const message = context.options?.message;
+                        if (message !== undefined && !validMessage(message)) return notice("Utilise une seule ligne de 1 000 caractères maximum.");
+                        return shareText(kind, id, message);
+                    }
+                });
+                if (typeof remove === "function") shortcuts.set(kind, remove);
+            } catch { /* A reserved name must not prevent use of the other shortcuts. */ }
+        }
+    }
+
     function refresh() {
         if (enabled()) {
             owner ??= account();
+            installShortcuts();
             try {
                 removeButton ??= ui?.addComposerButton?.({ label, icon, backpackId: "SpotifyShareCommands", backpackLabel: "Spotify", onPress: show });
             } catch { }
             return;
         }
         reset();
+        for (const remove of shortcuts.values()) { try { remove(); } catch { } }
+        shortcuts.clear();
         const remove = removeButton;
         removeButton = undefined;
         try { remove?.(); } catch { }
