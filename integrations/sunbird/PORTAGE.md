@@ -5,12 +5,12 @@ Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midn
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Midnightcord | 69 | 12 | 57 | 138 |
-| Hérités | 98 | 51 | 129 | 278 |
-| Total | 167 | 63 | 186 | 416 |
+| Hérités | 98 | 50 | 130 | 278 |
+| Total | 167 | 62 | 187 | 416 |
 
 La jauge de [midnightcord.fr](https://midnightcord.fr/) mesure la part des plugins dont au moins une fonction a été portée. Elle additionne les colonnes « Partiels identifiés » et « À vérifier » et divise le résultat par le total. Pour chaque nouveau portage, déplacer le plugin dans sa ligne d’origine et actualiser la ligne Total au même commit. Le site relit ce tableau automatiquement.
 
-Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 42 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 186 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
+Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 42 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 187 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
 
 Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cfa6391270ecad36af3d3023c07d3eed67bad42) contient 81 composants WASM. Chacun a réussi un cycle d’activation, de désactivation et de réactivation dans le simulateur Windows de Sunbird. Plusieurs plugins utilisent le même composant. Le nombre de composants ne sert donc pas au calcul de la jauge.
 
@@ -29,6 +29,7 @@ Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnem
 - **[WhosWatching](whos-watching.mts)** — Survol et compteur dans l’en-tête du salon. La liste de spectateurs s’actualise par pages de huit et donne accès aux profils avec les avatars du compte. Le rendu pendant un partage reste à vérifier.
 - **[CopyStatusUrls](copy-status-urls.mts)** — Le menu utilisateur présente les liens d’activité avant copie et peut demander à Discord les liens absents sur action explicite. L’accès dépend de la présence et des métadonnées communiquées pour le compte actif.
 - **[ShowSongName](show-song-name.mts)** — Le titre Spotify est demandé sur les présences entrantes sans modifier les envois ni écraser l’artiste. Affichage de secours à la connexion. Le rendu du mode DETAILS reste à confirmer dans Discord.
+- **[RoleColorEverywhere](role-color-everywhere/src/plugin.rs)** — Le composant Windows contrôle séparément les mentions, les en-têtes de rôles, le vocal, les réactions et les sondages. Ces cinq réglages complètent la teinte des messages et peuvent se synchroniser sur autorisation.
 
 ## Dernières intégrations
 
@@ -300,7 +301,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 
 ## Autres portages partiels
 
-Les quatre tableaux précédents détaillent 32 portages partiels. Les 31 autres figurent ci-dessous.
+Les quatre tableaux précédents détaillent 32 portages partiels. Les 30 autres figurent ci-dessous.
 
 - **BetterFolders** ([`70aa7011`](https://github.com/Karmahghosting/midnightcord/commit/70aa7011094c877c4835a16fc65dbfd8430b6014)) — Animation de la colonne incluse dans les sept réglages synchronisables sur autorisation. Le placement des icônes en haut du dossier et le maintien des icônes des serveurs restent à porter.
 - **BetterRoleContext** ([`14fed49`](https://github.com/Karmahghosting/midnightcord/commit/14fed49ab73e521c3a4ae5e7df2bf4166e8a20be)) — Accès depuis le serveur, le menu d’un membre, les réglages et Backpack. Filtrage des rôles et copie des identifiants même sans couleur. L’édition et le clic sur les pastilles de rôle restent dépendants du SDK.
@@ -322,7 +323,6 @@ Les quatre tableaux précédents détaillent 32 portages partiels. Les 31 autres
 - **QuickReply** ([`26b7a69`](https://github.com/Karmahghosting/midnightcord/commit/26b7a69c1b6992673f86d5c3728fbc0173d7e53c)) — Navigation facultative vers les messages vérifiés avec Ctrl+↑/↓. Les réponses natives exigent les API de brouillon absentes de ce fork. L’édition clavier reste à faire.
 - **RelationshipNotifier** ([`ecc9cec`](https://github.com/Karmahghosting/midnightcord/commit/ecc9cec790da22a9408366d45173c22ba39c7a5f)) — Sur accord, comparaison des identifiants d’amis et d’invitations à la reconnexion, avec concordance entre READY et cache. Instantané de moins de sept jours, sans noms. Les départs de serveurs ne sont pas attribués à une cause.
 - **ReviewDB** ([`5f9c6bb5`](https://github.com/Karmahghosting/midnightcord/commit/5f9c6bb5ac5240db8503d796d8a84e77a4eb6cf9)) — Connexion Discord sur accord pour le panneau actif, avis sur une ligne, modification, vote et retrait du vote. À vérifier avec le service.
-- **RoleColorEverywhere** ([`76c7641`](https://github.com/Karmahghosting/midnightcord/commit/76c764147903d25227b8e83cefa35ea2bcbe531b)) — Teinte du texte et pastille de rôle facultative dans la liste des membres, limitée au serveur actif. Mentions, réactions et sondages restent à porter.
 - **Signature** ([`9e4a351`](https://github.com/Karmahghosting/midnightcord/commit/9e4a3510caaa09430af79183bb83e15c1ed87031)) — Insertion manuelle ou signature automatique facultative en WASM, commune aux comptes. Respecte la pause, les messages chiffrés et la limite de 2 000 unités UTF-16. Éviter de cumuler les deux versions automatiques.
 - **SmartPingFilters** ([`62b7cd9`](https://github.com/Karmahghosting/midnightcord/commit/62b7cd946a6be2145903d196fb2bc4df11ee7449)) — Filtres Midnightcord et demande de silence des mentions privées sur le fork. Les alertes natives des serveurs et le contrôle des badges restent à porter.
 - **ToastNotifications** ([`99a0708a`](https://github.com/Karmahghosting/midnightcord/commit/99a0708a746610be84771b6f8d1c75e72c2494b5)) — Niveaux et sourdines du salon, de la catégorie et du serveur dans le cache vérifié. Les exceptions des amis et salons sélectionnés restent prioritaires. Suspension pendant le partage et en mode Streamer Midnightcord.

@@ -58,6 +58,7 @@ test("shares only the named module's approved setting declarations", () => {
     const core = Buffer.concat([header, manifest]);
     for (const [component, keys] of [
         ["Midnightcord-PlainFolderIcon", ["enabled"]],
+        ["Midnightcord-RoleColorEverywhere", ["chatMentions", "memberList", "voiceUsers", "reactorsList", "pollResults"]],
         ["Midnightcord-AlwaysSuper", ["superReactByDefault"]],
         ["Midnightcord-IgnoreActivities", ["ignorePlaying", "ignoreStreaming", "ignoreListening", "ignoreWatching", "ignoreCompeting"]],
         ["Midnightcord-CharacterCounter", ["colorEffects"]],

@@ -56,6 +56,7 @@ members = [
     "repeat-messages",
     "reply-timestamp",
     "reverse-image-search",
+    "role-color-everywhere",
     "secret-guard",
     "secret-guard-edits",
     "server-info",

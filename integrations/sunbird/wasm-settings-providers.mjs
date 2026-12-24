@@ -44,6 +44,20 @@ const serverListIndicatorModes = [
 export const wasmSettingsProviders = [
     notificationVolumeProvider,
     {
+        id: "Midnightcord-RoleColorEverywhere",
+        package: "midnightcord-role-color-everywhere",
+        plugin: "RoleColorEverywhere",
+        title: "Couleurs des rôles",
+        consentLabel: "les couleurs des rôles",
+        fields: [
+            switchSetting("chatMentions", "sunbirdRoleColorMentions", "Mentions et composeur"),
+            switchSetting("memberList", "sunbirdRoleColorMembers", "En-têtes de rôles"),
+            switchSetting("voiceUsers", "sunbirdRoleColorVoice", "Salons vocaux"),
+            switchSetting("reactorsList", "sunbirdRoleColorReactors", "Réactions"),
+            switchSetting("pollResults", "sunbirdRoleColorPolls", "Sondages")
+        ]
+    },
+    {
         id: "Midnightcord-PlainFolderIcon",
         package: "midnightcord-plain-folder-icon",
         plugin: "PlainFolderIcon",

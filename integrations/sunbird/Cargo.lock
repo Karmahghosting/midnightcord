@@ -548,6 +548,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-role-color-everywhere"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "midnightcord-rpc-editor"
 version = "0.1.0"
 dependencies = [
