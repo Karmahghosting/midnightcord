@@ -41,6 +41,8 @@ const actionSettings = [
     ["midnightcordCloud", "sauvegarde synchroniser cloud compte"],
     ["midnightcordGifTeams", "partage favoris gifs dossier equipe"],
     ["themeLibraryInstalled", "apparence themes installes"],
+    ["themeLibraryOnline", "apparence themes disponibles catalogue"],
+    ["quickCssEditor", "apparence feuille style quickcss css editer modifier"],
     ["quickCssImport", "apparence feuille style quickcss css import"],
     ["moreCommandsOpen", "morse des compte a rebours outils"]
 ] as const;

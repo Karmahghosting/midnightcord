@@ -12,6 +12,7 @@ type Action = { label: string; run(): unknown; };
 type Ticket = { page?: { revoke(): void; }; };
 type Mount = { remove?(): void; };
 interface Host {
+    themes?: { supported(): boolean; openThemesDir?(): void; reload?(): boolean; };
     ui: {
         supportsRevocablePageOnClose?: boolean;
         currentPlace?(): Place;
@@ -57,6 +58,27 @@ export function registerToolbox(host: Host, defaults: { enabled?: boolean; showP
         toolboxShowPluginMenu: { type: "switch", title: "Inclure le menu des plugins dans les outils", default: defaults.showPluginMenu !== false, onChange: close }
     });
 
+    function themeActions(): Action[] {
+        const { themes } = host;
+        const available: Action[] = [];
+        try {
+            if (!themes?.supported()) return available;
+            if (themes.openThemesDir) available.push({
+                label: "Ouvrir le dossier des thèmes",
+                run() { if (themes.supported()) themes.openThemesDir?.(); }
+            });
+            if (themes.reload) available.push({
+                label: "Recharger le thème actif",
+                run() {
+                    if (!themes.supported()) return;
+                    const reloaded = themes.reload?.();
+                    ui.toast?.(reloaded ? "Thème rechargé." : "Aucun thème local à recharger.");
+                }
+            });
+        } catch { }
+        return available;
+    }
+
     function refresh() {
         if (!active || !settings.toolboxEnabled || !visible()) {
             close();
@@ -77,7 +99,7 @@ export function registerToolbox(host: Host, defaults: { enabled?: boolean; showP
                 const valid = () => active && button === handle && settings.toolboxEnabled && visible()
                     && (account === undefined || account === id) && resolveSunbirdCommandAccount(ui, context) === id;
                 const ticket: Ticket = {};
-                const buttons = actions(settings.toolboxShowPluginMenu).map(action => ({
+                const buttons = [...actions(settings.toolboxShowPluginMenu), ...themeActions()].map(action => ({
                     label: action.label,
                     async onPress() {
                         if (current !== ticket) return;

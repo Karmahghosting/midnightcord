@@ -6,7 +6,7 @@ import { commandPaletteActions } from "../command-palette.mts";
 import preferences from "../preferences.ts";
 import { registerToolbox } from "../toolbox.mts";
 
-function fixture() {
+function fixture(themes) {
     const place = { currentUserId: "123456789012345679", channelId: "323456789012345678" };
     const calls = [], pages = [], headers = [];
     let visible = true, schema, switchAccount, unload;
@@ -14,6 +14,7 @@ function fixture() {
     const action = title => ({ type: "button", title, onPress() { calls.push(title); } });
     const definitions = { midnightcordPlugins: action("Plugins"), midnightcordCloud: action("Cloud"), privateAction: action("Autre") };
     const tool = registerToolbox({
+        themes,
         ui: {
             supportsRevocablePageOnClose: true,
             currentPlace: () => ({ ...place }),
@@ -43,6 +44,27 @@ function fixture() {
         open() { headers[0].onPress({ ...place }); return pages.at(-1); }
     };
 }
+
+test("the Classic theme menu exposes the installed editor, catalogue and desktop actions once", async () => {
+    const calls = [];
+    let supported = true;
+    const f = fixture({ supported: () => supported, openThemesDir() { calls.push("folder"); }, reload() { calls.push("reload"); return true; } });
+    f.set("toolboxEnabled", true);
+    f.set("toolboxShowPluginMenu", false);
+    f.definitions.themeLibraryOnline = { type: "button", title: "Catalogue", onPress() { calls.push("catalogue"); } };
+    f.definitions.quickCssEditor = { type: "button", title: "Modifier le QuickCSS", onPress() { calls.push("editor"); } };
+    for (const label of ["Catalogue", "Modifier le QuickCSS", "Ouvrir le dossier des thèmes", "Recharger le thème actif"]) {
+        const entry = f.open().buttons.find(action => action.label === label);
+        await entry.onPress();
+        await entry.onPress();
+    }
+    assert.deepEqual(calls, ["catalogue", "editor", "folder", "reload"]);
+    const previous = f.open().buttons.at(-1);
+    supported = false;
+    await previous.onPress();
+    assert.equal(calls.length, 4);
+    assert.deepEqual(f.open().buttons.map(action => action.label), ["Cloud", "Catalogue", "Modifier le QuickCSS"]);
+});
 
 test("the header button is optional and opens only the available quick actions", () => {
     const f = fixture();
