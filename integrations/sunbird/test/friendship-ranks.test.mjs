@@ -23,6 +23,7 @@ function fixture(t, { enabled = true, readGate, header = false, showFriends = fa
     const set = db.prepare("INSERT OR REPLACE INTO relationships(k,v) VALUES (?,?)");
     const place = { currentUserId: account, channelId: channel, guildId: guild };
     const queries = [];
+    const profile = {};
     const pages = [];
     const notices = [];
     const settings = {
@@ -54,6 +55,8 @@ function fixture(t, { enabled = true, readGate, header = false, showFriends = fa
             }
         }),
         ui: {
+            addProfileSection(spec) { profile.section = spec; return () => { delete profile.section; }; },
+            addProfileTab(spec) { profile.tab = spec; return () => { delete profile.tab; }; },
             supportsRevocablePageOnClose: true,
             ...(header && {
                 addMessageHeaderDecoration(options) {
@@ -84,6 +87,7 @@ function fixture(t, { enabled = true, readGate, header = false, showFriends = fa
     return {
         module, schema, settings, place, action, select, queries, queriesReturned, pages, notices, owner, unload, badgeUpdates, timers,
         get removed() { return removed; },
+        profile,
         get headerRemoved() { return headerRemoved; },
         render(userId = friend) { return headerAction?.render({ userId }); },
         showFriends(value) { settings.friendshipRanksShowFriendsInChat = value; schema.friendshipRanksShowFriendsInChat.onChange(); },
@@ -101,6 +105,19 @@ function fixture(t, { enabled = true, readGate, header = false, showFriends = fa
         }
     };
 }
+
+test("shows the verified rank in profile surfaces and invalidates it on removal", async t => {
+    const f = fixture(t, { header: true });
+    f.put(dateAt(365));
+    f.module.refresh();
+    assert.equal(await f.profile.section.render({ userId: friend }), "Star");
+    assert.equal((await f.profile.tab.render({ userId: friend }))[0].title, "Star");
+    assert.deepEqual(await f.profile.tab.render({ userId: account }), []);
+    f.event("relationshipRemove", { id: friend });
+    assert.deepEqual(await f.profile.tab.render({ userId: friend }), []);
+    f.unload();
+    assert.deepEqual(f.profile, {});
+});
 
 test("all Classic thresholds yield one native rank, including exact threshold days", async t => {
     const f = fixture(t);
