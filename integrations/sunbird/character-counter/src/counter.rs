@@ -1,5 +1,28 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+fn counter_color(used: u64, limit: u64, enabled: bool) -> Option<u32> {
+    if !enabled { return None; }
+    match used.saturating_mul(100) / limit {
+        0..50 => None,
+        50..75 => Some(0xE5B138),
+        75..90 => Some(0xE88231),
+        _ => Some(0xE05258),
+    }
+}
+
+/// Sunbird's composer-count supplies the actual limit and length, never the draft.
+/// Discord owns the negative counter above the limit and reserves 19 bytes for digits.
+pub fn native_count(id: u64, colors: bool) -> Option<(String, Option<u32>)> {
+    let limit = id >> 32;
+    let used = id & u64::from(u32::MAX);
+    if used == 0 || used > limit { return None; }
+    let label = format!("{used}/{limit}");
+    if label.len() > 19 { return None; }
+    // A decoration piece uses ARGB, whereas the dialog's text takes RGB.
+    let color = counter_color(used, limit, colors).map(|rgb| 0xff00_0000 | rgb);
+    Some((label, color))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     pub account: u64,
@@ -56,13 +79,7 @@ impl Draft {
     }
 
     pub fn color(&self, enabled: bool) -> Option<u32> {
-        if !enabled { return None; }
-        match self.units.saturating_mul(100) / self.limit {
-            0..50 => None,
-            50..75 => Some(0xE5B138),
-            75..90 => Some(0xE88231),
-            _ => Some(0xE05258),
-        }
+        counter_color(self.units as u64, self.limit as u64, enabled)
     }
 
     pub fn ready(&self) -> bool { self.text.is_some() }
@@ -78,6 +95,33 @@ mod tests {
     use super::*;
 
     const HERE: Target = Target { account: 1, channel: 2, guild: Some(3) };
+
+    #[test]
+    fn native_count_uses_both_host_values_for_every_render() {
+        for (used, limit) in [(1, 2000), (124, 2000), (124, 4000), (4000, 4000), (23, 80), (1, 80)] {
+            let id = (limit << 32) | used;
+            assert_eq!(native_count(id, false), Some((format!("{used}/{limit}"), None)));
+        }
+    }
+
+    #[test]
+    fn native_count_leaves_empty_overflow_and_oversized_labels_to_discord() {
+        for id in [0, 5, 2000 << 32, (2000 << 32) | 2001, u64::MAX] {
+            assert_eq!(native_count(id, true), None);
+        }
+        let last = 999_999_999_u64;
+        assert_eq!(native_count((last << 32) | last, true), Some(("999999999/999999999".into(), Some(0xffe05258))));
+    }
+
+    #[test]
+    fn native_color_uses_classic_thresholds_and_opaque_argb() {
+        for (used, color) in [(999, None), (1000, Some(0xffe5b138)), (1499, Some(0xffe5b138)),
+            (1500, Some(0xffe88231)), (1799, Some(0xffe88231)), (1800, Some(0xffe05258))] {
+            let id = (2000 << 32) | used;
+            assert_eq!(native_count(id, true).unwrap().1, color);
+            assert_eq!(native_count(id, false).unwrap().1, None);
+        }
+    }
 
     #[test]
     fn counts_utf16_and_preserves_spacing_and_newlines() {

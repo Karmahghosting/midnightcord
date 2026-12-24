@@ -1,6 +1,6 @@
 [package]
 name = "midnightcord-character-counter"
-description = "Midnightcord CharacterCounter writing dialog for Sunbird"
+description = "Midnightcord live composer character counter for Sunbird"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"

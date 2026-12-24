@@ -51,7 +51,7 @@ Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont
 | ContentWarning | [`65d587c`](https://github.com/Karmahghosting/midnightcord/commit/65d587c9384ab9d4e25063ed1da7abe153159dc9) | Les fichiers joints reçoivent aussi un spoiler local si le texte correspond. Les aperçus enrichis et le survol restent à traiter. |
 | BetterBanReasons | [`6668bb4`](https://github.com/Karmahghosting/midnightcord/commit/6668bb4db7447a92bd5784c340d0ef0cfd143734) | Motif ponctuel et choix de durée par motif. Copie et rappel de la durée, sans remplissage du formulaire de bannissement. |
 | WhosWatching | [`f991f68`](https://github.com/Karmahghosting/midnightcord/commit/f991f68e77817a128cdfe5421e01e9e588477167) | Sur demande, jusqu’à quatre spectateurs dans l’infobulle de l’en-tête du salon. La liste dépend des événements du partage. |
-| CharacterCounter | [`0b50a7b`](https://github.com/Karmahghosting/midnightcord/commit/0b50a7bb072aca1a973abc2e9c46edae2324f6ba) | Compte en direct dans une fenêtre du composeur, avec couleur et limite Nitro. Le SDK ne fournit pas le brouillon natif déjà saisi. |
+| CharacterCounter | [Module](character-counter/src/plugin.rs) | Compteur natif sur les versions compatibles avec `composer-count`. Fenêtre de secours si l’hôte refuse la décoration. La 2.0.102170 échoue au contrôle du compteur natif. |
 
 ## Premier lot
 
@@ -70,7 +70,9 @@ Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont
 
 ## Points à valider sur le client
 
-Le [fork Windows x64](https://github.com/Karmahghosting/sunbird/tree/42602211f00024e8aba4df3c2ebf48746b484184) fournit les fonctions natives supplémentaires. Le ZIP contient les plugins. L’hôte Sunbird doit être compilé séparément. Les essais QuickJS, SQLite et WASM utilisent des comptes fictifs. Ils ne valident ni le démarrage de Discord Rust 2.0.102170 ni le rendu des éléments. Les lignes de salons visibles exigent le SDK du fork, notamment pour MemberCount, VoiceChannelSearch et WaitForSlot.
+Le [fork Windows x64](https://github.com/Karmahghosting/sunbird/tree/6518c7adfa6082275b08b34e9addb8e32bd60750) fournit les fonctions natives supplémentaires. Le ZIP contient les plugins. L’hôte Sunbird doit être compilé séparément. Les essais QuickJS, SQLite et WASM utilisent des comptes fictifs. Ils ne valident ni le démarrage de Discord Rust 2.0.102170 ni le rendu des éléments. Les lignes de salons visibles exigent le SDK du fork, notamment pour MemberCount, VoiceChannelSearch et WaitForSlot.
+
+Le contrôle hors ligne du fichier Windows x64 2.0.102170 trouve 98 points de compatibilité sur 150 dans le fork. Le [projet amont](https://github.com/sunbird-tools/sunbird/tree/bce75ed94b862a1ddd5fa1db0b7343bd4e681302) en trouve 145 sur 185. Les deux contrôles échouent notamment pour le compteur et plusieurs composants des paramètres. Les deux listes de contrôles diffèrent. Aucune session Discord n’a été lancée pour ces essais.
 
 ### Vérification du lot [`e258d51`](https://github.com/Karmahghosting/midnightcord/commit/e258d5121141894b8e8190e175a33c87ffd1bae2) à [`b338b6e`](https://github.com/Karmahghosting/midnightcord/commit/b338b6e06f86858ea41c49b3f038f560102e1811)
 
@@ -82,7 +84,7 @@ Le paquet de développement contient 81 composants WASM. Les 3 548 tests Node pa
 
 Les huit commits de plugins vont de [BetterFolders](https://github.com/Karmahghosting/midnightcord/commit/70aa7011094c877c4835a16fc65dbfd8430b6014) à [SpotifyActivityToggle](https://github.com/Karmahghosting/midnightcord/commit/4aa0e49f297bf043e81d60526b8a0f906026e6fa). Le [fork Windows](https://github.com/Karmahghosting/sunbird/compare/acaa3810d6...42602211f0) contient cinq commits. Les lecteurs YouTube et TIDAL utilisent la même API.
 
-Le lot suivant étend six des huit modules restés inchangés, ainsi que DynamicIslande et ToastNotifications. CharacterCounter ne reçoit toujours pas la longueur du brouillon principal. SuperReactionTweaks ne dispose pas du contrôle des animations simultanées. Les contrôles hors ligne ne permettent pas de conclure à une parité complète.
+Le lot suivant étend six des huit modules restés inchangés, ainsi que DynamicIslande et ToastNotifications. À ce stade, CharacterCounter ne recevait pas la longueur du brouillon principal. SuperReactionTweaks ne disposait pas du contrôle des animations simultanées. Les contrôles hors ligne ne permettent pas de conclure à une parité complète.
 
 Le ZIP vérifié contient 81 composants WASM. Les contrôles hors ligne couvrent 3580 tests Node réussis, 16 tests Rust des modules, 22 tests ciblés de Sunbird et le typage strict des huit fichiers TypeScript modifiés. Les essais QuickJS du bundle vérifient les boutons de FriendCodes et Spotify sur un service fictif. Les deux scénarios de favoris GIF et de synchronisation Cloud passent avec les versions simulées 2.0.101321 et 2.0.102170.
 

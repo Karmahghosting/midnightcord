@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-use super::counter::{Draft, Target};
+use super::counter::{Draft, Target, native_count};
 use exports::sunbird::plugin::ui_handler::Event;
 use std::cell::{Cell, RefCell};
 use sunbird::plugin::{
@@ -9,13 +9,15 @@ use sunbird::plugin::{
     stores::{self, sql},
     types::{Icon, Place},
     ui::{
-        Align, Button, ButtonStyle, Component, Dialog, DialogSize, Input, InputStyle, Mounted,
-        Node, Space, Stack, Text, TextStyle, UiError, current_place, insert_composer, mount, open_dialog, toast,
+        Align, Button, ButtonStyle, Component, Decorator, Dialog, DialogSize, Input, InputStyle, Mounted,
+        Node, Piece, Rendered, Space, Stack, Text, TextStyle, UiError, current_place, decorate,
+        insert_composer, mount, open_dialog, toast,
     },
 };
 use sunbird_sdk::Slot;
 
 const COMPOSER: u32 = 1;
+const NATIVE: u32 = 2;
 const INPUT: u32 = 1;
 const COUNT: u32 = 2;
 const INSERT: u32 = 3;
@@ -23,16 +25,11 @@ const STRIDE: u32 = 4;
 const OPEN: &str = "openCharacterCounter";
 const COLORS: &str = "colorEffects";
 const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M4 3h16v5h-2V5h-5v10h2v2H9v-2h2V5H6v3H4V3zm-1 16h18v2H3v-2z"/></svg>"#;
-const PREMIUM: &str = "
-    WITH profile AS (
-        SELECT CASE WHEN LENGTH(CAST(v AS BLOB)) <= 65536 AND JSON_VALID(CAST(v AS TEXT))
-            THEN CAST(v AS TEXT) END AS doc FROM meta WHERE k = 'me'
-    )
-    SELECT JSON_EXTRACT(doc, '$.premium_type') FROM profile
-    WHERE JSON_EXTRACT(doc, '$.id') = ?1 AND JSON_TYPE(doc, '$.premium_type') = 'integer'
-    LIMIT 2";
+const PREMIUM: &str = include_str!("premium.sql");
 
 thread_local! {
+    static LIVE: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+    static COLOR_EFFECTS: Cell<bool> = const { Cell::new(true) };
     static BUTTON: RefCell<Option<Mounted>> = const { RefCell::new(None) };
     static EDITOR: RefCell<Option<Editor>> = const { RefCell::new(None) };
     static GENERATION: Cell<u32> = const { Cell::new(0) };
@@ -55,8 +52,8 @@ async fn premium(account: u64) -> Option<i64> {
     Some(*value)
 }
 
-fn count(draft: &Draft, colors: bool) -> Component {
-    Component::Text(Text { value: draft.label(), style: TextStyle::Heading, color: draft.color(colors) })
+fn count(draft: &Draft) -> Component {
+    Component::Text(Text { value: draft.label(), style: TextStyle::Heading, color: draft.color(COLOR_EFFECTS.get()) })
 }
 
 fn insert_button(draft: &Draft) -> Component {
@@ -71,7 +68,6 @@ struct Editor {
     tag: u32,
     target: Target,
     draft: Draft,
-    colors: bool,
     label: Node,
     confirm: Node,
 }
@@ -79,13 +75,12 @@ struct Editor {
 impl Editor {
     fn show(tag: u32, target: Target, premium: Option<i64>) -> Result<Self, UiError> {
         let draft = Draft::new(target, premium);
-        let colors = !matches!(get(COLORS), Value::Switch(false));
         let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
         root.insert(&Node::create(tag + INPUT, &Component::Input(Input {
             initial: String::new(), placeholder: "Écris ou colle ton texte ici…".to_owned(),
             style: InputStyle::Plain, multiline: true,
         }))?, None);
-        let label = Node::create(tag + COUNT, &count(&draft, colors))?;
+        let label = Node::create(tag + COUNT, &count(&draft))?;
         root.insert(&label, None);
         // Keep the action out of the default footer. Enter edits the text and never inserts it.
         let confirm = Node::create(tag + INSERT, &insert_button(&draft))?;
@@ -95,13 +90,13 @@ impl Editor {
             subtitle: Some("Seul le texte de cette fenêtre est compté. L’insertion se fait au curseur du brouillon.".to_owned()),
             size: DialogSize::Medium,
         }, &root, None)?;
-        Ok(Self { _dialog: dialog, tag, target, draft, colors, label, confirm })
+        Ok(Self { _dialog: dialog, tag, target, draft, label, confirm })
     }
 
     fn edit(&mut self, text: String) {
         let ready = self.draft.ready();
         self.draft.edit(text);
-        let _ = self.label.update(&count(&self.draft, self.colors));
+        let _ = self.label.update(&count(&self.draft));
         if ready != self.draft.ready() {
             let _ = self.confirm.update(&insert_button(&self.draft));
         }
@@ -130,24 +125,36 @@ struct MidnightcordCharacterCounter;
     platform: "desktop",
     grants: [gateway],
     enabled: false,
-    description: "Compte les caractères dans une fenêtre de rédaction et insère le texte dans le brouillon sur demande.",
+    description: "Affiche le nombre de caractères et la limite sous le message en cours de rédaction sur les versions compatibles.",
     author: "Midnightcord, port de CharacterCounter par thororen et creations",
     version: "0.1.0",
 )]
 impl Plugin for MidnightcordCharacterCounter {
     async fn init() -> Result<(), String> {
+        // The host drops all resources on disable. A fresh registration also releases
+        // the previous one if the same instance is initialized again.
+        next_tag();
+        EDITOR.set(None);
+        BUTTON.set(None);
+        LIVE.set(None);
         define(&[
             Spec {
-                key: OPEN.to_owned(), title: "Ouvrir le compteur de caractères".to_owned(),
-                description: Some("La limite passe de 2 000 à 4 000 caractères si Nitro est détecté sur ce compte.".to_owned()),
+                key: OPEN.to_owned(), title: "Ouvrir la fenêtre de rédaction".to_owned(),
+                description: Some("Cette fenêtre compte son propre texte et permet de l’insérer dans le brouillon.".to_owned()),
                 kind: Kind::Button(Some(Icon::Svg(ICON.to_owned()))),
             },
             Spec {
                 key: COLORS.to_owned(), title: "Colorer le compteur à l’approche de la limite".to_owned(),
-                description: None, kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
+                description: Some("La fenêtre de rédaction utilise ces couleurs. La barre de saisie conserve les couleurs de Discord.".to_owned()),
+                kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
             },
         ]);
-        if let Ok(button) = Node::create(COMPOSER, &Component::Button(Button {
+        COLOR_EFFECTS.set(!matches!(get(COLORS), Value::Switch(false)));
+        // The pinned SDK predates Decoration::ComposerCount. The WIT name is stable
+        // and older hosts refuse it with NotFoundInThisBuild.
+        if let Ok(decoration) = decorate(NATIVE, "composer-count", 0) {
+            LIVE.set(Some(decoration));
+        } else if let Ok(button) = Node::create(COMPOSER, &Component::Button(Button {
             label: "Compteur de caractères".to_owned(), icon: Some(Icon::Svg(ICON.to_owned())),
             style: ButtonStyle::Icon, active: false, disabled: false,
         })) {
@@ -156,16 +163,25 @@ impl Plugin for MidnightcordCharacterCounter {
         Ok(())
     }
 
+    fn render(tag: u32, id: u64) -> Option<Rendered> {
+        if tag != NATIVE || LIVE.with_borrow(Option::is_none) { return None; }
+        let (text, color) = native_count(id, COLOR_EFFECTS.get())?;
+        Some(Rendered { pieces: vec![Piece { text, color, icons: Vec::new() }], tint: None })
+    }
+
     async fn setting_pressed(key: String) {
         if key == OPEN { open(current_place()).await; }
     }
 
     async fn setting_changed(key: String, value: Value) {
-        if key == COLORS {
-            EDITOR.with_borrow_mut(|slot| {
+        if key == COLORS && let Value::Switch(enabled) = value {
+            COLOR_EFFECTS.set(enabled);
+            LIVE.with_borrow(|slot| {
+                if let Some(decoration) = slot { decoration.invalidate(None); }
+            });
+            EDITOR.with_borrow(|slot| {
                 if let Some(editor) = slot {
-                    editor.colors = !matches!(value, Value::Switch(false));
-                    let _ = editor.label.update(&count(&editor.draft, editor.colors));
+                    let _ = editor.label.update(&count(&editor.draft));
                 }
             });
         }
@@ -177,7 +193,7 @@ impl Plugin for MidnightcordCharacterCounter {
     }
 
     async fn ui_event(tag: u32, event: Event, place: Place) {
-        if tag == COMPOSER && matches!(event, Event::Press) {
+        if tag == COMPOSER && matches!(event, Event::Press) && BUTTON.with_borrow(Option::is_some) {
             open(place).await;
             return;
         }
