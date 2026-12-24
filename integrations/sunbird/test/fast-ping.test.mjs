@@ -16,7 +16,7 @@ const otherChannel = "456789012345678901";
 const userId = "567890123456789012";
 const mention = "<@" + userId + "> ";
 
-function fixture({ enabled = true, trailingSpace, insert = async () => true, nativeClose = true, nativeDraft = true } = {}) {
+function fixture({ enabled = true, trailingSpace, insert = async () => true, nativeClose = true, nativeDraft = true, panel } = {}) {
     const place = { currentUserId: accountId, channelId };
     const reads = [], notices = [], copies = [], pages = [], composer = new Set();
     const state = {};
@@ -28,6 +28,7 @@ function fixture({ enabled = true, trailingSpace, insert = async () => true, nat
             return state;
         } },
         ui: {
+            ...(panel && { supportsComposerPanelAnchor: true, showFloatingPanel: panel }),
             supportsRevocablePageInput: true,
             ...(nativeClose && { supportsRevocablePageOnClose: true }),
             currentPlace() { return { ...place }; },
@@ -81,6 +82,48 @@ test("FastPing only registers on the supported native page and foreground compos
     assert.equal(f.composer.size, 1);
     f.change("fastPingEnabled", false);
     assert.equal(f.composer.size, 0);
+});
+
+test("the composer popover validates the ID as typed and only converts the current selection on click", async () => {
+    let panel, closed = false;
+    const f = fixture({ trailingSpace: false, panel(spec) {
+        panel = spec;
+        return { update(next) { panel = next; return true; }, close() { closed = true; } };
+    } });
+    [...f.composer][0].onPress(f.place);
+    assert.equal(panel.anchor, "composer");
+    const input = panel.sections[0].onInput;
+    input(userId);
+    const stale = panel.sections[1].buttons[0];
+    assert.equal(stale.label, "Ping " + userId);
+    input(userId + "!");
+    assert.equal(panel.sections[1].type, "text");
+    stale.onPress();
+    assert.deepEqual(f.insertions, []);
+    input(otherAccount);
+    const button = panel.sections[1].buttons[0];
+    button.onPress();
+    button.onPress();
+    await setImmediate();
+    assert.equal(closed, true);
+    assert.deepEqual(f.insertions, [{ accountId, channelId, text: "<@" + otherAccount + ">" }]);
+    assert.deepEqual(f.pages, []);
+});
+
+test("the popover cannot insert after a channel change and falls back when no anchor is available", () => {
+    let panel;
+    const f = fixture({ panel(spec) {
+        panel = spec;
+        return { update(next) { panel = next; return true; }, close() {} };
+    } });
+    [...f.composer][0].onPress(f.place);
+    panel.sections[0].onInput(userId);
+    f.place.channelId = otherChannel;
+    panel.sections[1].buttons[0].onPress();
+    assert.deepEqual(f.insertions, []);
+    const fallback = fixture({ panel() { throw new Error("not anchored"); } });
+    [...fallback.composer][0].onPress(fallback.place);
+    assert.equal(fallback.field().type, "input");
 });
 
 test("FastPing previews a valid mention from Settings before inserting into the original draft once", async () => {

@@ -16,6 +16,12 @@ type Place = { currentUserId?: string | null; channelId?: string | null; };
 type Scope = { accountId: string; channelId: string; };
 type Page = { revoke(): void; };
 type View = { page?: Page; };
+type Popover = { sections: (
+    | { type: "field"; title: string; value: string; onInput(text: string): void; }
+    | { type: "buttons"; buttons: Button[]; }
+    | { type: "text"; text: string; }
+)[]; };
+type Panel = { update(content: Popover): boolean; close(): void; };
 
 interface Host {
     settings: { define(schema: {
@@ -30,6 +36,8 @@ interface Host {
         currentPlace?(): Place;
         supportsRevocablePageInput?: true;
         supportsRevocablePageOnClose?: true;
+        supportsComposerPanelAnchor?: true;
+        showFloatingPanel?(options: Popover & { anchor: "composer"; width: number; maxHeight: number; onClose(): void; }): Panel;
         openRevocablePage?(options: { title: string; sections: PageSection[]; onClose(): void; }): Page;
         insertComposerForForeground?(options: Scope & { text: string; }): Promise<boolean>;
         addComposerButton?(options: {
@@ -135,6 +143,53 @@ export function registerFastPing(host: Host, preferences: { enabled?: boolean; t
         showInput(scope, "");
     }
 
+    function openPopover(context?: Place) {
+        const selected = foreground(context);
+        if (!selected || !ui?.supportsComposerPanelAnchor || !ui.showFloatingPanel) return openInput(context);
+        const scope = selected;
+        invalidate();
+        const ticket: View = view = {};
+        let panel: Panel;
+        let revision = 0;
+        function current() {
+            if (view !== ticket) return false;
+            if (sameScope(scope)) return true;
+            invalidate();
+            return false;
+        }
+        function content(value: string): Popover {
+            const latest = ++revision;
+            const id = value.length <= 24 ? value.replace(/^ +| +$/g, "") : "";
+            const sections: Popover["sections"] = [{
+                type: "field", title: "Identifiant Discord", value, onInput(text) {
+                    if (!current() || typeof text !== "string") return;
+                    try {
+                        if (panel.update(content(text.length <= 24 ? text : ""))) return;
+                    } catch { }
+                    invalidate();
+                }
+            }];
+            if (isSnowflake(id)) {
+                sections.push({ type: "buttons", buttons: [{ label: "Ping " + id, onPress() {
+                    if (!current() || latest !== revision) return;
+                    void insertMention(scope, id, mentionText(id));
+                } }] });
+            } else if (value) sections.push({ type: "text", text: "Entre uniquement les chiffres de l’identifiant." });
+            return { sections };
+        }
+        try {
+            panel = ui.showFloatingPanel({
+                ...content(""), anchor: "composer", width: 340, maxHeight: 176,
+                onClose() { if (view === ticket) invalidate(); }
+            });
+            if (current()) ticket.page = { revoke: () => panel.close() };
+            else panel.close();
+        } catch {
+            // Backpack and older desktop builds may not supply a live composer anchor.
+            if (current()) showInput(scope, "");
+        }
+    }
+
     function showInput(scope: Scope, initial: string) {
         show(scope, openLabel, current => [{
             type: "input", label: "Identifiant Discord de l’utilisateur", initial, maxLength: 24,
@@ -147,8 +202,12 @@ export function registerFastPing(host: Host, preferences: { enabled?: boolean; t
         }]);
     }
 
+    function mentionText(userId: string) {
+        return "<@" + userId + ">" + (settings.fastPingTrailingSpace === true ? " " : "");
+    }
+
     function showPreview(scope: Scope, userId: string) {
-        const mention = "<@" + userId + ">" + (settings.fastPingTrailingSpace === true ? " " : "");
+        const mention = mentionText(userId);
         show(scope, "Mention Discord", current => [
             { type: "code", text: mention, monospace: true },
             { type: "buttons", buttons: [
@@ -179,7 +238,7 @@ export function registerFastPing(host: Host, preferences: { enabled?: boolean; t
         if (enabled()) {
             try {
                 if (!removeButton) removeButton = ui?.addComposerButton?.({
-                    label: openLabel, icon, backpackId: "FastPing", backpackLabel: "FastPing", onPress: openInput
+                    label: openLabel, icon, backpackId: "FastPing", backpackLabel: "FastPing", onPress: openPopover
                 });
             } catch { }
             return;
