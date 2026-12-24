@@ -59,6 +59,7 @@ export const wasmSettingsProviders = [
         consentLabel: "les réglages de navigation des dossiers",
         fields: [
             switchSetting("sidebar", "sunbirdBetterFoldersSidebar", "Barre latérale des dossiers"),
+            switchSetting("sidebarAnim", "sunbirdBetterFoldersSidebarAnimation", "Animer la barre des dossiers"),
             switchSetting("closeAllFolders", "sunbirdBetterFoldersCloseOutside", "Fermer les dossiers hors de leurs serveurs", false),
             switchSetting("closeAllHomeButton", "sunbirdBetterFoldersCloseOnHome", "Fermer les dossiers en cliquant sur Accueil", false),
             switchSetting("closeOthers", "sunbirdBetterFoldersCloseOthers", "Fermer les autres dossiers", false),

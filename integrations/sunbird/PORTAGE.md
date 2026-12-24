@@ -304,7 +304,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 
 Les quatre tableaux précédents détaillent 33 portages partiels. Les 29 autres figurent ci-dessous.
 
-- **BetterFolders** ([`70aa7011`](https://github.com/Karmahghosting/midnightcord/commit/70aa7011094c877c4835a16fc65dbfd8430b6014)) — Animation locale facultative de la colonne. Le placement des icônes de dossier reste à porter.
+- **BetterFolders** ([`70aa7011`](https://github.com/Karmahghosting/midnightcord/commit/70aa7011094c877c4835a16fc65dbfd8430b6014)) — Animation de la colonne incluse dans les sept réglages synchronisables sur autorisation. Le placement des icônes en haut du dossier et le maintien des icônes des serveurs restent à porter.
 - **BetterRoleContext** ([`14fed49`](https://github.com/Karmahghosting/midnightcord/commit/14fed49ab73e521c3a4ae5e7df2bf4166e8a20be)) — Accès depuis le serveur, le menu d’un membre, les réglages et Backpack. Filtrage des rôles et copie des identifiants même sans couleur. L’édition et le clic sur les pastilles de rôle restent dépendants du SDK.
 - **BiggerStreamPreview** ([`b7d94e9`](https://github.com/Karmahghosting/midnightcord/commit/b7d94e9947747ff02414335185238fbe28111b9c)) — Menu utilisateur ou salon vocal, choix du partage et demande d’aperçu en 1 280 × 720. Pas de survol direct du stream.
 - **CopyEmojiMarkdown** ([`1937316`](https://github.com/Karmahghosting/midnightcord/commit/19373166f4df8039b1add0050a79e21b8d6278ba)) — Sélecteur paginé depuis le menu du serveur actif pour copier le code d’un émoji. Le sélecteur Discord ne fournit pas son propre menu contextuel.
