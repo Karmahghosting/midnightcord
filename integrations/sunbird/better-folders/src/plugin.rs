@@ -12,6 +12,12 @@ struct Options {
     #[setting(key = "sidebar", title = "Barre latérale des dossiers", default = true)]
     sidebar: bool,
     #[setting(
+        key = "sidebarAnim", title = "Animer la barre des dossiers",
+        description = "Ouvre et referme progressivement la colonne en 200 ms avec une version compatible de Sunbird.",
+        default = true
+    )]
+    sidebar_anim: bool,
+    #[setting(
         key = "closeAllFolders",
         title = "Fermer les dossiers en quittant leurs serveurs",
         description = "Ferme les dossiers en sélectionnant un serveur hors dossier, Accueil ou un message privé.",
@@ -32,6 +38,7 @@ impl Options {
     fn tweaks(self) -> [(OptionsKey, FolderTweak, bool); FolderTweak::COUNT] {
         [
             (OptionsKey::Sidebar, FolderTweak::Sidebar, self.sidebar),
+            (OptionsKey::SidebarAnim, FolderTweak::SidebarAnimation, self.sidebar && self.sidebar_anim),
             (OptionsKey::CloseAllFolders, FolderTweak::CloseOutside, self.close_all_folders),
             (OptionsKey::CloseAllHomeButton, FolderTweak::CloseHome, self.close_all_home_button),
             (OptionsKey::CloseOthers, FolderTweak::CloseOthers, self.close_others),
@@ -49,10 +56,15 @@ fn refresh(options: Options, changed: Option<OptionsKey>) -> Result<(), String> 
     HELD.with_borrow_mut(|held| {
         let mut unavailable = Vec::new();
         for (key, tweak, enabled) in options.tweaks() {
-            if changed.is_some_and(|changed| changed != key) {
+            if changed.is_some_and(|changed| changed != key
+                && !(changed == OptionsKey::Sidebar && key == OptionsKey::SidebarAnim))
+            {
                 continue;
             }
             if let Err(error) = tweak.apply(held, enabled, take) {
+                // Sunbird builds predating this optional capability still
+                // display the original column without an animation.
+                if key == OptionsKey::SidebarAnim && changed != Some(OptionsKey::SidebarAnim) { continue; }
                 unavailable.push(format!("{} ({})", tweak.name(), error.name()));
             }
         }

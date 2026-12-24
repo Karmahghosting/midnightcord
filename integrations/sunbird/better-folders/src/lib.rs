@@ -9,6 +9,7 @@ include!("plugin.rs");
 #[derive(Clone, Copy)]
 enum FolderTweak {
     Sidebar,
+    SidebarAnimation,
     CloseOutside,
     CloseHome,
     CloseOthers,
@@ -23,6 +24,7 @@ impl FolderTweak {
     const fn name(self) -> &'static str {
         match self {
             Self::Sidebar => "folder-column",
+            Self::SidebarAnimation => "folder-column-animation",
             Self::CloseOutside => "folder-close-outside",
             Self::CloseHome => "folder-close-home",
             Self::CloseOthers => "folder-close-others",
@@ -60,6 +62,7 @@ mod tests {
     fn independently_acquires_and_releases_the_expected_public_tweaks() {
         let pairings = [
             (FolderTweak::Sidebar, "folder-column"),
+            (FolderTweak::SidebarAnimation, "folder-column-animation"),
             (FolderTweak::CloseOutside, "folder-close-outside"),
             (FolderTweak::CloseHome, "folder-close-home"),
             (FolderTweak::CloseOthers, "folder-close-others"),
@@ -79,6 +82,19 @@ mod tests {
         FolderTweak::CloseHome.apply(&mut held, false, unexpected).unwrap();
         assert_eq!(*released.borrow(), ["folder-close-home"]);
         assert_eq!(held.iter().flatten().count(), FolderTweak::COUNT - 1);
+    }
+
+    #[test]
+    fn older_hosts_keep_the_sidebar_when_animation_is_unavailable() {
+        let mut held = [None; FolderTweak::COUNT];
+        FolderTweak::Sidebar.apply(&mut held, true, |_| Ok::<_, ()>("drawer")).unwrap();
+        let failed = FolderTweak::SidebarAnimation.apply(&mut held, true, |name| {
+            assert_eq!(name, "folder-column-animation");
+            Err(())
+        });
+        assert!(failed.is_err());
+        assert!(held[FolderTweak::SidebarAnimation as usize].is_none());
+        assert_eq!(held[FolderTweak::Sidebar as usize], Some("drawer"));
     }
 
     #[test]
