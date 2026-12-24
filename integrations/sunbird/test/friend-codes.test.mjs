@@ -17,7 +17,7 @@ function invite(code = sampleCode, fields = {}) {
     return { type: 2, code, expires_at: expiry, uses: 1, max_uses: 5, inviter: { id: account }, ...fields };
 }
 
-function fixture({ enabled = true, routeAllowed = true, hasScopedRead = true } = {}) {
+function fixture({ enabled = true, routeAllowed = true, hasScopedRead = true, writes = {} } = {}) {
     const calls = [], pages = [], copies = [], notices = [];
     const placeAccount = account;
     let activeAccount = account;
@@ -31,6 +31,7 @@ function fixture({ enabled = true, routeAllowed = true, hasScopedRead = true } =
             return values;
         } },
         discord: {
+            ...writes,
             foregroundUser: () => activeAccount,
             canReadForForeground(path) { assert.equal(path, route); return routeAllowed; },
             ...(hasScopedRead && { getForForeground(...args) {
@@ -211,4 +212,81 @@ test("bounds parsing and page output, and keeps service errors out of the interf
         assert.doesNotMatch(JSON.stringify(shown), /response-private-fixture|Friend-X/u);
         assert.deepEqual(f.copies, []);
     });
+});
+
+test("creates once from an empty list, verifies by reading the same account and never copies silently", async () => {
+    const writes = [];
+    const f = fixture({ writes: { async createFriendInviteForForeground(id) { writes.push(id); return true; } } });
+    f.open();
+    await f.answer([]);
+    const button = f.button("Créer un code");
+    button.onPress();
+    button.onPress();
+    await setImmediate();
+    assert.deepEqual(writes, [account]);
+    assert.deepEqual(f.calls[1].args, [account, route]);
+    await f.answer([invite()]);
+    assert.match(f.notices.at(-1), /créé/);
+    assert.ok(f.button("Copier le lien"));
+    assert.deepEqual(f.copies, []);
+});
+
+test("cancel and stale button cannot revoke; changed codes require a fresh confirmation", async () => {
+    const writes = [];
+    const f = fixture({ writes: { async revokeFriendInvitesForForeground(id) { writes.push(id); return true; } } });
+    f.open();
+    await f.answer([invite()]);
+    f.button("Révoquer tous les codes").onPress();
+    const stale = f.button("Confirmer la révocation");
+    f.button("Annuler").onPress();
+    stale.onPress();
+    assert.equal(f.calls.length, 1);
+    f.button("Révoquer tous les codes").onPress();
+    f.button("Confirmer la révocation").onPress();
+    await f.answer([invite("changed")]);
+    assert.deepEqual(writes, []);
+    assert.match(f.notices.at(-1), /changé/);
+    f.button("Révoquer tous les codes").onPress();
+    const confirm = f.button("Confirmer la révocation");
+    confirm.onPress();
+    confirm.onPress();
+    await f.answer([invite("changed")]);
+    assert.deepEqual(writes, [account]);
+    assert.equal(f.calls.length, 4);
+    await f.answer([]);
+    assert.match(f.notices.at(-1), /révoqués/);
+    assert.match(f.pages.at(-1).sections[0].text, /Aucun code/);
+});
+
+test("a switch, close, disable or unload during the last read cancels revocation", async () => {
+    for (const stop of [f => f.switchTo(otherAccount, false), f => f.pages.at(-1).onClose(), f => f.setEnabled(false), f => f.unload()]) {
+        let calls = 0;
+        const f = fixture({ writes: { async revokeFriendInvitesForForeground() { calls++; return true; } } });
+        f.open();
+        await f.answer([invite()]);
+        f.button("Révoquer tous les codes").onPress();
+        f.button("Confirmer la révocation").onPress();
+        stop(f);
+        await f.answer([invite()]);
+        assert.equal(calls, 0);
+    }
+});
+
+test("ambiguous create results never replay a write or display private errors", async () => {
+    for (const result of [true, false, new Error(hiddenContent)]) {
+        let calls = 0;
+        const f = fixture({ writes: { async createFriendInviteForForeground() {
+            calls++;
+            if (result instanceof Error) throw result;
+            return result;
+        } } });
+        f.open();
+        await f.answer([]);
+        f.button("Créer un code").onPress();
+        await setImmediate();
+        await f.answer([]);
+        assert.equal(calls, 1);
+        assert.match(f.notices.at(-1), /Impossible de confirmer/);
+        assert.ok(!JSON.stringify(f.notices).includes(hiddenContent));
+    }
 });

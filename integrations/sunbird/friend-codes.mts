@@ -23,6 +23,8 @@ interface Host {
         foregroundUser?(): string | null;
         getForForeground?(accountId: string, path: string): Promise<Response>;
         canReadForForeground?(path: string): boolean;
+        createFriendInviteForForeground?(accountId: string): Promise<boolean>;
+        revokeFriendInvitesForForeground?(accountId: string): Promise<boolean>;
     };
     ui: {
         currentPlace?(): { currentUserId?: string | null; };
@@ -101,6 +103,8 @@ export function registerFriendCodes(host: Host, defaults: { enabled?: boolean; }
     try { if (discord.canReadForForeground && !discord.canReadForForeground(path)) return; }
     catch { return; }
     const get = discord.getForForeground.bind(discord);
+    const create = discord.createFriendInviteForForeground?.bind(discord);
+    const revokeAll = discord.revokeFriendInvitesForForeground?.bind(discord);
     const open = ui.openRevocablePage.bind(ui);
     const copy = ui.copy.bind(ui);
     let active = true;
@@ -165,10 +169,10 @@ export function registerFriendCodes(host: Host, defaults: { enabled?: boolean; }
     }
 
     function showInvites(panel: View, start: number) {
-        if (!panel.invites.length) return showText(panel, "Aucun code d’ami actif disponible.");
-        const offset = Math.min(start, Math.floor((panel.invites.length - 1) / pageSize) * pageSize);
+        const offset = Math.max(0, Math.min(start, Math.floor((panel.invites.length - 1) / pageSize) * pageSize));
         mount(panel, screen => {
             const sections: Section[] = [];
+            if (!panel.invites.length) sections.push({ type: "text", text: "Aucun code d’ami actif disponible." });
             for (const [index, invite] of panel.invites.slice(offset, offset + pageSize).entries()) {
                 sections.push({ type: "text", title: invite.code, text: describe(invite) });
                 sections.push({ type: "buttons", buttons: [{ label: "Copier le lien", onPress() {
@@ -185,8 +189,66 @@ export function registerFriendCodes(host: Host, defaults: { enabled?: boolean; }
             if (offset > 0) buttons.push({ label: "Page précédente", onPress() { turn(offset - pageSize); } });
             if (offset + pageSize < panel.invites.length) buttons.push({ label: "Page suivante", onPress() { turn(offset + pageSize); } });
             if (buttons.length) sections.push({ type: "buttons", buttons });
+            const actions: Button[] = [];
+            if (create) actions.push({ label: "Créer un code", onPress() { void change(panel, screen, "create"); } });
+            if (revokeAll && panel.invites.length) actions.push({ label: "Révoquer tous les codes", onPress() {
+                if (!current(panel, screen) || panel.busy) return;
+                mount(panel, confirm => [
+                    { type: "text", title: "Révoquer toutes les invitations d’ami ?",
+                        text: `Tous les liens de ce compte cesseront de fonctionner, y compris ceux déjà partagés. Codes actifs affichés : ${panel.invites.length}. Cette action est définitive.` },
+                    { type: "buttons", buttons: [
+                        { label: "Annuler", onPress() { if (current(panel, confirm) && !panel.busy) showInvites(panel, offset); } },
+                        { label: "Confirmer la révocation", onPress() { void change(panel, confirm, "revoke"); } }
+                    ] }
+                ]);
+            } });
+            if (actions.length) sections.push({ type: "buttons", buttons: actions });
             return sections;
         });
+    }
+
+    async function change(panel: View, screen: Screen, action: "create" | "revoke") {
+        const write = action === "create" ? create : revokeAll;
+        if (!write || panel.busy || !current(panel, screen)) return;
+        panel.busy = true;
+        const known = new Set(panel.invites.map(invite => invite.code));
+        try {
+            if (action === "revoke") {
+                // Discord revokes all codes in one call. Ask again if another device changed the list.
+                const check = await get(panel.accountId, path);
+                if (!current(panel, screen)) return;
+                if (!check.ok || check.status !== 200) return showText(panel, unavailable);
+                const latest = readInvites(check.text(), panel.accountId, now());
+                if (!current(panel, screen)) return;
+                if (!known.size || known.size !== latest.length || latest.some(invite => !known.has(invite.code))) {
+                    panel.invites = latest;
+                    notice("La liste a changé. Vérifie les codes avant de confirmer à nouveau.");
+                    return showInvites(panel, 0);
+                }
+            }
+            const waiting = showText(panel, action === "create" ? "Création du code…" : "Révocation des codes…");
+            if (!waiting || !current(panel, waiting)) return;
+            let confirmed = false;
+            try { confirmed = await write(panel.accountId) === true; }
+            catch { /* A lost response can still mean success. Only retry the read. */ }
+            if (!current(panel, waiting)) return;
+            const uncertain = "Impossible de confirmer la modification. Vérifie tes codes avant de réessayer.";
+            try {
+                const response = await get(panel.accountId, path);
+                if (!current(panel, waiting)) return;
+                if (!response.ok || response.status !== 200) return showText(panel, uncertain);
+                const latest = readInvites(response.text(), panel.accountId, now());
+                if (!current(panel, waiting)) return;
+                const created = latest.find(invite => !known.has(invite.code));
+                const matches = action === "create" ? !!created : latest.length === 0;
+                panel.invites = latest;
+                showInvites(panel, action === "create" && created ? Math.floor(latest.indexOf(created) / pageSize) * pageSize : 0);
+                if (current(panel)) notice(confirmed && matches
+                    ? (action === "create" ? "Code d’ami créé." : "Tous les codes d’ami ont été révoqués.")
+                    : uncertain);
+            } catch { if (current(panel, waiting)) showText(panel, uncertain); }
+        } catch { if (current(panel, screen)) showText(panel, unavailable); }
+        finally { panel.busy = false; }
     }
 
     async function refresh(panel: View, screen: Screen, offset: number, code?: string) {
@@ -232,7 +294,7 @@ export function registerFriendCodes(host: Host, defaults: { enabled?: boolean; }
     host.onUnload(() => { active = false; close(); });
     return {
         title: "FriendCodes",
-        description: "Consulte et copie les invitations d’ami de ton compte Discord.",
+        description: create && revokeAll ? "Crée, copie et révoque tes invitations d’ami Discord." : "Consulte et copie les invitations d’ami de ton compte Discord.",
         enabledSetting: "friendCodesEnabled" as const,
         buttons: [{ label: title, onPress: browse }]
     };
