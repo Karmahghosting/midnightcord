@@ -22,12 +22,14 @@ const gif = /^https:\/\/(?:[a-z0-9-]+\.)?(?:tenor\.com|giphy\.com|klipy\.com)\/[
 
 // Select bounded private-channel keys, then each channel's exact cached last message.
 // The scan never substitutes a stale earlier message when that row is missing or hidden.
-const previewQuery = `
+export type PeekTarget = { kind: "channel" | "user"; id: string; };
+const previewQuery = (target?: PeekTarget) => `
 WITH owner AS (
     SELECT JSON_EXTRACT(${logCacheDocument}, '$.id') AS id FROM meta WHERE k = 'me' AND id = ?1
 ), private_channels AS MATERIALIZED (
     SELECT SUBSTR(k, 22) AS padded, ${logCacheDocument} AS doc FROM channels
     WHERE k >= '00000000000000000000:' AND k < '00000000000000000000;'
+        ${target?.kind === "channel" ? "AND k = ?3" : ""}
         AND LENGTH(k) = 41 AND SUBSTR(k, 22) NOT GLOB '*[^0-9]*' AND EXISTS (SELECT 1 FROM owner)
     ORDER BY k DESC LIMIT ${maxPrivateRows}
 ), candidates AS (
@@ -53,6 +55,7 @@ WITH owner AS (
             AND JSON_EXTRACT(doc, '$.flags') BETWEEN 0 AND 4294967295 AND (JSON_EXTRACT(doc, '$.flags') & ${hiddenChannel}) = 0))
 ), sorted AS (
     SELECT * FROM candidates WHERE recipients IS NOT NULL AND (kind = 3 OR JSON_ARRAY_LENGTH(recipients) = 1)
+        ${target?.kind === "user" ? "AND kind = 1 AND JSON_EXTRACT(recipients, '$[0].id') = ?3" : ""}
         AND (kind <> 1 OR JSON_EXTRACT(recipients, '$[0].id') <> ?1)
         AND NOT EXISTS (
             SELECT 1 FROM (
@@ -123,14 +126,17 @@ function preview(row: Row) {
     return "";
 }
 
-export async function readMessagePeeks(stores: MessageLogStores, accountId: string, hideMuted: boolean) {
-    if (!isSnowflake(accountId)) return;
-    const rows = await stores.sql<Row>(previewQuery, accountId, hideMuted ? "unmuted" : "all");
+export async function readMessagePeeks(stores: MessageLogStores, accountId: string, hideMuted: boolean, target?: PeekTarget) {
+    if (!isSnowflake(accountId) || (target && (!isSnowflake(target.id) || !["channel", "user"].includes(target.kind)))) return;
+    const filter = target ? [target.kind === "channel" ? "00000000000000000000:" + target.id.padStart(20, "0") : target.id] : [];
+    const rows = await stores.sql<Row>(previewQuery(target), accountId, hideMuted ? "unmuted" : "all", ...filter);
     if (!Array.isArray(rows) || rows[0]?.owner !== accountId || rows[0].channel !== null || rows.length > maxPreviews + 1) return;
     const result: MessagePeek[] = [];
     for (const row of rows.slice(1)) {
         if (row.owner !== null || !isSnowflake(row.channel) || !isSnowflake(row.message) || !isSnowflake(row.author)
             || (row.kind !== 1 && row.kind !== 3)) continue;
+        if (target?.kind === "channel" && row.channel !== target.id) continue;
+        if (target?.kind === "user" && (row.kind !== 1 || (row.author !== accountId && row.author !== target.id))) continue;
         const content = preview(row);
         if (!content) continue;
         result.push({

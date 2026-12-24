@@ -3,13 +3,14 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { readMessagePeeks } from "./message-peek-cache.mts";
+import { readMessagePeeks, type PeekTarget } from "./message-peek-cache.mts";
 import type { MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 type Place = { accountId: string; channelId: string | null; guildId: string | null; };
 type Page = { revoke(): void; };
-type Snapshot = { place: Place; page?: Page; displayedAt?: number; };
+type Snapshot = { place: Place; page?: Page; displayedAt?: number; target?: PeekTarget; };
+type Menu = { target: string; id: string; currentUserId?: string | null; userId?: string; channelId?: string; guildId?: string | null; };
 type Switch = { type: "switch"; title: string; description?: string; default: boolean; onChange(): void; };
 type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
@@ -22,6 +23,7 @@ interface Host {
     }): { readonly messagePeekEnabled: boolean; readonly messagePeekHideMuted: boolean; }; };
     stores?: MessageLogStores;
     ui: {
+        addMenuAction?(options: { target: PeekTarget["kind"]; label: string; visible(context: Menu): boolean; onPress(context: Menu): void; }): () => void;
         currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
         supportsRevocablePageOnClose?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
@@ -70,7 +72,7 @@ export function registerMessagePeek(host: Host, defaults: { enabled?: boolean; h
             type: "switch", title: "Masquer les conversations en sourdine", default: defaults.hideMuted === true, onChange: revoke,
             description: "Quand ce réglage est actif, seules les conversations dont le cache confirme que la sourdine est désactivée sont affichées."
         },
-        messagePeekOpen: { type: "button", title, onPress: browse }
+        messagePeekOpen: { type: "button", title, onPress() { browse(); } }
     });
 
     function foreground(): Place | undefined {
@@ -108,7 +110,7 @@ export function registerMessagePeek(host: Host, defaults: { enabled?: boolean; h
     async function load(expected: Snapshot) {
         pending = true;
         try {
-            const entries = await readMessagePeeks(cache, expected.place.accountId, settings.messagePeekHideMuted === true);
+            const entries = await readMessagePeeks(cache, expected.place.accountId, settings.messagePeekHideMuted === true, expected.target);
             if (!current(expected)) return;
             if (!entries) return notify("Impossible de vérifier les messages privés du compte actif.");
             const readAt = now();
@@ -117,7 +119,7 @@ export function registerMessagePeek(host: Host, defaults: { enabled?: boolean; h
                 return ago ? [{ type: "text", title: `${row.name} · ${ago}`, text: `${row.author} · ${row.preview}` }] : [];
             });
             if (!sections.length) sections.push({ type: "text", text: "Aucun message récent vérifiable dans le cache de ce compte." });
-            sections.push({ type: "buttons", buttons: [{ label: "Actualiser", onPress() { if (current(expected)) browse(); } }] });
+            sections.push({ type: "buttons", buttons: [{ label: "Actualiser", onPress() { if (current(expected)) browse(expected.target); } }] });
             const page = open({ title, sections, onClose() { if (viewed === expected) viewed = undefined; } });
             if (current(expected)) {
                 expected.page = page;
@@ -132,16 +134,36 @@ export function registerMessagePeek(host: Host, defaults: { enabled?: boolean; h
         }
     }
 
-    function browse() {
+    function browse(target?: PeekTarget) {
         const place = foreground();
         if (!place || pending) return;
         revoke();
-        const expected = viewed = { place };
+        const expected = viewed = { place, target };
         void load(expected);
     }
 
+    const removers: (() => void)[] = [];
+    for (const kind of ["user", "channel"] as const) {
+        function eligible(context: Menu) {
+            const place = foreground();
+            return !!place && !place.guildId && !context.guildId && context.target === kind && isSnowflake(context.id)
+                && context.currentUserId === place.accountId && context.id !== place.accountId
+                && (kind === "user" ? context.userId : context.channelId) === context.id;
+        }
+        try {
+            const remove = ui.addMenuAction?.({
+                target: kind, label: "Aperçu du dernier message privé", visible: eligible,
+                onPress(context) { if (eligible(context)) browse({ kind, id: context.id }); }
+            });
+            if (remove) removers.push(remove);
+        } catch { }
+    }
     host.onAccountSwitch(value => { account = isSnowflake(value) ? value : null; revoke(); });
-    host.onUnload(() => { active = false; revoke(); });
+    host.onUnload(() => {
+        active = false;
+        revoke();
+        for (const remove of removers) { try { remove(); } catch { } }
+    });
     return { title: "MessagePeek", description: "Affiche le dernier message des conversations privées présentes dans le cache.",
-        buttons: [{ label: title, onPress: browse }] };
+        buttons: [{ label: title, onPress() { browse(); } }] };
 }

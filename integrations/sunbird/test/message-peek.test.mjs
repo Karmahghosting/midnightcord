@@ -27,6 +27,7 @@ function fixture(t, { defaults = { enabled: true }, support = true, readGate } =
     const pages = [];
     const timers = [];
     const notices = [];
+    const menus = new Map();
     const settings = {};
     let place = { currentUserId: account, channelId: dmId(1), guildId: null };
     let masked = false;
@@ -56,6 +57,7 @@ function fixture(t, { defaults = { enabled: true }, support = true, readGate } =
             return settings;
         } },
         ui: {
+            addMenuAction(action) { menus.set(action.target, action); return () => menus.delete(action.target); },
             supportsRevocablePageOnClose: support,
             currentPlace: () => ({ ...place }),
             openRevocablePage(opts) {
@@ -70,7 +72,7 @@ function fixture(t, { defaults = { enabled: true }, support = true, readGate } =
         onUnload(fn) { onUnload = fn; }
     }, defaults, () => !masked, () => clock);
     return {
-        feature, owner, channel, message, stores, reads, pages, notices,
+        feature, owner, channel, message, stores, reads, pages, notices, menus,
         set(key, value) { settings[key] = value; schema[key].onChange(); },
         browse() { schema.messagePeekOpen.onPress(); },
         switchTo(id) { place.currentUserId = id; onAccount(id); },
@@ -86,6 +88,34 @@ function fixture(t, { defaults = { enabled: true }, support = true, readGate } =
         }
     };
 }
+
+test("a private menu scopes the preview and refresh to that one conversation", async t => {
+    const f = fixture(t);
+    f.channel(dmId(1), stamp(7));
+    f.message(dmId(1), stamp(7), { content: "direct" });
+    f.channel(dmId(2), stamp(2), { type: 3, name: "groupe", recipients: [{ id: friend }, { id: guest }] });
+    f.message(dmId(2), stamp(2), { content: "collectif" });
+    for (const [target, id, text] of [["user", friend, "direct"], ["channel", dmId(2), "collectif"]]) {
+        const action = f.menus.get(target);
+        const context = { target, id, currentUserId: account, [target + "Id"]: id };
+        assert.ok(action.visible(context));
+        assert.equal(action.visible({ ...context, guildId }), false);
+        assert.equal(action.visible({ ...context, currentUserId: guest }), false);
+        action.onPress(context);
+        await setImmediate();
+        assert.equal(f.pages.at(-1).sections.length, 2);
+        assert.ok(f.pages.at(-1).sections[0].text.endsWith(text));
+        f.pages.at(-1).sections[1].buttons[0].onPress();
+        await setImmediate();
+        assert.equal(f.pages.at(-1).sections.length, 2);
+        assert.ok(f.pages.at(-1).sections[0].text.endsWith(text));
+    }
+    f.mask();
+    f.menus.get("user").onPress({ target: "user", id: friend, userId: friend, currentUserId: account });
+    assert.equal(f.reads.length, 4);
+    f.unload();
+    assert.equal(f.menus.size, 0);
+});
 
 test("previews the newest direct and group messages with the cached author and relative time", async t => {
     const f = fixture(t);
