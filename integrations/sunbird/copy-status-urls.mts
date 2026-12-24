@@ -5,6 +5,7 @@
  */
 
 import { isSnowflake } from "./portable-settings.mjs";
+import { registerPresenceSnapshots } from "./presence-snapshots.mts";
 import { readCachedFriends, type FriendshipDateStore } from "./friendship-date.mts";
 
 type Menu = { target: string; id: string; userId?: string; currentUserId: string | null; };
@@ -102,6 +103,7 @@ export function registerCopyStatusUrls(host: Host, defaults: { enabled?: boolean
     const copy = ui.copy.bind(ui);
     let active = true;
     let selectedAccount: string | null | undefined;
+    let discardSnapshot: (() => void) | undefined;
     let offered: Selection | undefined;
     let view: View | undefined;
     const cache = new Map<string, Snapshot>();
@@ -125,7 +127,7 @@ export function registerCopyStatusUrls(host: Host, defaults: { enabled?: boolean
         view = undefined;
         try { old?.page?.revoke(); } catch { }
     }
-    function reset() { cache.clear(); offered = undefined; close(); }
+    function reset() { discardSnapshot?.(); cache.clear(); offered = undefined; close(); }
     function forget(user: string) {
         cache.delete(user);
         if (offered?.snapshot.user === user) offered = undefined;
@@ -184,37 +186,46 @@ export function registerCopyStatusUrls(host: Host, defaults: { enabled?: boolean
         }
     }
 
-    host.hook(gateway.presenceUpdate, {
-        after(event, ok) {
+    function here() {
+        const current = foreground();
+        return current && { id: current.currentUserId, guild: current.guildId };
+    }
+
+    function receive(scope: { id: string; guild?: string | null; }, rows: Presence[]) {
+        const seen = now();
+        for (const event of rows) {
             const user = event?.user?.id;
             const guild = event?.guild_id ?? null;
-            if (!ok || !enabled() || !isSnowflake(user) || (guild !== null && !isSnowflake(guild))) return;
-            const seen = now();
+            if (!isSnowflake(user) || (guild !== null && (!isSnowflake(guild) || guild !== scope.guild))
+                || (!guild && user !== scope.id && typeof stores?.sql !== "function")) continue;
             const links = linksFrom(event, seen);
             if (!links.length) {
                 if (cache.get(user)?.guild === guild) forget(user);
-                return;
+                continue;
             }
-            const here = foreground();
-            if (!here || (guild && guild !== here.guildId)
-                || (!guild && user !== here.currentUserId && typeof stores?.sql !== "function")) return;
             const previous = cache.get(user);
-            if (previous?.account === here.currentUserId && previous.guild === guild && seen >= previous.seen
+            if (previous?.account === scope.id && previous.guild === guild && seen >= previous.seen
                 && seen - previous.seen < maxAge && links.length === previous.links.length
                 && links.every(({ title, url, end }, i) => previous.links[i].title === title
                     && previous.links[i].url === url && previous.links[i].end === end)) {
                 previous.seen = seen;
-                return;
+                continue;
             }
             forget(user);
             if (cache.size >= maxUsers) {
                 const oldest = cache.keys().next().value;
                 if (oldest) forget(oldest);
             }
-            cache.set(user, { account: here.currentUserId, user, guild, seen, links });
+            cache.set(user, { account: scope.id, user, guild, seen, links });
+        }
+    }
+    host.hook(gateway.presenceUpdate, {
+        after(event, ok) {
+            const scope = ok === true && here();
+            if (scope) receive(scope, [event]);
         }
     });
-    if (gateway.ready != null) host.hook(gateway.ready, { after(_, ok) { if (ok) reset(); } });
+    discardSnapshot = registerPresenceSnapshots<Presence>(gateway, host.hook.bind(host), here, reset, receive);
     const remove = ui.addMenuAction({
         target: "user", label: title,
         visible(context) { offered = select(context); return offered !== undefined; },

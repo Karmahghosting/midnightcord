@@ -22,7 +22,7 @@ function fixture({ enabled = true, without, read = async () => friends, copy = (
     const hooks = {}, pages = [], copies = [], notices = [], reads = [];
     let schema, action, unload, switchAccount;
     const host = {
-        gateway: { ready: "ready", presenceUpdate: "presence" },
+        gateway: { ready: "ready", readySupplemental: "supplemental", guildMembersChunk: "chunk", presenceUpdate: "presence" },
         hook(signal, handler) { hooks[signal] = handler.after; },
         settings: { define(options) {
             schema = options;
@@ -49,7 +49,7 @@ function fixture({ enabled = true, without, read = async () => friends, copy = (
     if (without) delete host.ui[without];
     const module = registerCopyStatusUrls(host, { enabled }, () => state.now);
     return {
-        module, action, state, place, pages, copies, notices, reads,
+        module, action, state, place, pages, copies, notices, reads, hooks,
         preview: () => pages.at(-1).sections.filter(section => section.type === "code"),
         press: (index = 0) => pages.at(-1).sections.filter(section => section.type === "buttons")[index].buttons[0].onPress(),
         toggle(value) { state.copyStatusUrlsEnabled = value; schema.copyStatusUrlsEnabled.onChange(); },
@@ -78,6 +78,33 @@ test("CopyStatusUrls requires the user menu, revocable pages and clipboard, and 
     assert.equal(f.action.visible(menu), false);
     f.unload();
     assert.equal(f.state.removed, true);
+});
+
+test("initial guild activities support copying on demand and a later member snapshot revokes an open preview", () => {
+    const f = fixture();
+    const ready = { user: { id: account }, guilds: [{ id: guild, presences: [event] }] };
+    f.hooks.ready({ ...ready, user: { id: otherAccount } }, true);
+    assert.equal(f.action.visible(menu), false);
+    f.hooks.ready(ready, true);
+    f.open();
+    assert.deepEqual(f.copies, []);
+    assert.deepEqual(f.preview().map(item => item.text), [first, second]);
+    f.hooks.chunk({ guild_id: guild, presences: [{ ...event, status: "offline" }] }, true);
+    assert.equal(f.action.visible(menu), false);
+    f.press();
+    assert.deepEqual(f.copies, []);
+});
+
+test("merged friend activity still requires a current friendship before exposing any link", async () => {
+    const f = fixture({ read: async () => [] });
+    f.hooks.ready({ user: { id: account }, relationships: [{ id: user, type: 1 }] }, true);
+    f.hooks.supplemental({ merged_presences: { friends: [{ user_id: user, status: "online", activities: [activity] }] } }, true);
+    assert.equal(f.action.visible(menu), true);
+    f.open();
+    await setImmediate();
+    assert.equal(f.reads.length, 1);
+    assert.equal(f.pages.length, 0);
+    assert.deepEqual(f.copies, []);
 });
 
 test("CopyStatusUrls previews button links in order and copies only a selected URL without opening or reading it", () => {
