@@ -56,7 +56,7 @@ Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnem
 
 | Plugin Classic | Commit | Fonction et limite actuelle |
 | --- | --- | --- |
-| IgnoreActivities | [`d643599`](https://github.com/Karmahghosting/midnightcord/commit/d64359924a21e7ee6a5b7fd795ed67e6a95a5e13) | Filtrage par nom exact, y compris les jeux sans identifiant. Exceptions par identifiant prioritaires. La connexion initiale et les jeux enregistrés restent hors du filtre. |
+| IgnoreActivities | [`d643599`](https://github.com/Karmahghosting/midnightcord/commit/d64359924a21e7ee6a5b7fd795ed67e6a95a5e13) | Filtre des jeux détectés sur les futures présences. Détection facultative, 24 jeux récents en mémoire et 64 sélections locales, exceptions prioritaires. La connexion initiale et l’onglet natif des jeux enregistrés restent hors du filtre. |
 | HideMedia | [`eba0bc0`](https://github.com/Karmahghosting/midnightcord/commit/eba0bc03a358a582fdcb0bf071ec7ab17c02246c) | Masque aussi les galeries, fichiers et miniatures des composants V2 en préservant les boutons et le texte. Les messages en cache doivent être rechargés. |
 | ShowSongName | [`5d4c5f6`](https://github.com/Karmahghosting/midnightcord/commit/5d4c5f65eb842dec0a88b3adf43e2814c06b7906) | Les titres déjà reçus à la connexion et les données de présence des membres alimentent l’affichage. Le texte de l’artiste reste visible. |
 | HideMessages | [`86de243`](https://github.com/Karmahghosting/midnightcord/commit/86de24366a7cfed30907bf4b567ada89217e336c) | Masquage temporaire du contenu des MP d’un correspondant dans la conversation choisie au prochain chargement. La ligne de la liste et le survol ne changent pas. |
