@@ -11,7 +11,7 @@ const song = { type: 2, name: "Spotify", details: "Orbit", state: "Artist", time
 const event = { user: { id: userId }, guild_id: guild, status: "online", activities: [song] };
 
 function fixture(enabled = true) {
-    const hooks = {}, ui = {}, renders = {}, draws = [], waits = [];
+    const hooks = {}, before = {}, ui = {}, renders = {}, draws = [], waits = [];
     let switchTo, unload, schema, foreground = account, time = 5000;
     const values = {};
     const mount = key => ({ render }) => {
@@ -30,14 +30,15 @@ function fixture(enabled = true) {
             values.showSongNameEnabled = schema.default;
             return values;
         } },
-        gateway: { presenceUpdate: "presence", ready: "ready", guildMemberListUpdate: "members", readySupplemental: "supplemental" },
-        hook(key, { after }) { hooks[key] = after; },
+        gateway: { presenceUpdate: "presence", ready: "ready", guildMemberListUpdate: "members",
+            readySupplemental: "supplemental", guildMembersChunk: "chunk" },
+        hook(key, handler) { hooks[key] = handler.after; before[key] = handler.before; },
         onAccountSwitch(fn) { switchTo = fn; },
         onUnload(fn) { unload = fn; }
     }, { enabled }, () => time);
     plugin.refresh();
     return {
-        hooks, renders, draws, waits, switchTo, unload, place,
+        hooks, before, renders, draws, waits, switchTo, unload, place,
         change(value) { values.showSongNameEnabled = value; schema.onChange(); },
         foreground(id) { foreground = id; },
         async expire() { time = 20000; waits.shift()(); await Promise.resolve(); }
@@ -57,6 +58,60 @@ test("initial Spotify titles follow the active guild and disappear on a new memb
     const member = { user: { id: userId }, presence: { status: "online", activities: [] } };
     f.hooks.members({ guild_id: guild, ops: [{ op: "UPDATE", item: { member } }] }, true);
     assert.equal(f.renders.list({ userId }), null);
+});
+
+test("native Spotify status requests DETAILS locally without replacing artist metadata or duplicating the title", () => {
+    const f = fixture();
+    const other = { ...song, name: "Other", status_display_type: 1 };
+    const track = { ...song, status_display_type: 1, timestamps: { start: "100", end: "10000" } };
+    const original = { ...event, activities: [other, track], extra: "kept" };
+    const updated = f.before.presence(original);
+    assert.deepEqual(updated, { ...original, activities: [other, { ...track, status_display_type: 2 }] });
+    assert.equal(track.status_display_type, 1);
+    assert.equal(updated.activities[1].state, "Artist");
+    assert.equal(f.before.presence(updated), undefined);
+    f.hooks.presence(updated, true);
+    assert.equal(f.renders.list({ userId }), null);
+    assert.equal(f.renders.profile({ userId }), "♫ Orbit");
+    f.hooks.presence(original, true);
+    assert.equal(f.renders.list({ userId }), "♫ Orbit");
+    assert.equal(f.draws.length, 4);
+});
+
+test("member list updates and chunks select the track only for matching users in the active guild", () => {
+    const f = fixture();
+    assert.equal(f.before.ready, undefined);
+    assert.equal(f.before.supplemental, undefined);
+    const presence = { status: "online", activities: [song] };
+    const item = { member: { user: { id: userId }, presence } };
+    const unrelated = { member: { user: { id: account }, presence: event } };
+    const payload = { guild_id: guild, ops: [{ op: "SYNC", items: [unrelated, item] }, { op: "UPDATE", item }] };
+    const updated = f.before.members(payload);
+    assert.equal(updated.ops[0].items[0], unrelated);
+    assert.equal(updated.ops[0].items[1].member.presence.activities[0].status_display_type, 2);
+    assert.equal(updated.ops[1].item.member.presence.activities[0].status_display_type, 2);
+    assert.equal(song.status_display_type, undefined);
+    assert.equal(f.before.members({ ...payload, guild_id: userId }), undefined);
+    const chunk = { guild_id: guild, presences: [event] };
+    assert.equal(f.before.chunk(chunk).presences[0].activities[0].status_display_type, 2);
+    assert.equal(f.before.chunk({ ...chunk, unsafe: Number.MAX_SAFE_INTEGER + 1 }), undefined);
+});
+
+test("native replacement ignores expired, malformed or unsafe rows and stops with the plugin", () => {
+    const f = fixture();
+    for (const patch of [
+        { user: null }, { status: "offline" }, { guild_id: userId }, { extra: { id: Number.MAX_SAFE_INTEGER + 1 } },
+        { activities: [{ ...song, timestamps: { end: "10" } }] }, { activities: [{ ...song, type: 0 }] },
+        { activities: [{ ...song, details: "\u202einvalid" }] }, { activities: [{ ...song, status_display_type: 42 }] }
+    ]) assert.equal(f.before.presence({ ...event, ...patch }), undefined);
+    f.change(false);
+    assert.equal(f.before.presence(event), undefined);
+    f.change(true);
+    f.foreground(userId);
+    assert.equal(f.before.presence(event), undefined);
+    f.foreground(account);
+    f.unload();
+    assert.equal(f.before.presence(event), undefined);
 });
 
 test("supplemental Spotify rows are bounded, scoped to READY and share one expiry timer", async () => {

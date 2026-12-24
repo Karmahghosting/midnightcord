@@ -569,7 +569,7 @@ Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les
 
 **SpotifyShareCommands** ajoute *Partager mon écoute Spotify* au composeur et à Backpack. Choisis le morceau, l’album ou le premier artiste pour insérer son lien dans le brouillon. Sur les versions compatibles, valider la commande `/track`, `/album` ou `/artist` partage directement le lien avec un message facultatif. Les noms de commande déjà utilisés sont conservés. Discord doit signaler une écoute en cours sur ton compte avec un horodatage et les identifiants correspondants. L’écoute reste en mémoire.
 
-**ShowSongName** affiche le titre Spotify à côté du nom des membres et dans leur profil dès que Discord envoie une présence. La ligne native avec l’artiste reste intacte. Les titres expirent localement et sont effacés au changement de compte.
+**ShowSongName** demande à Discord d’afficher le titre Spotify pour les nouvelles présences du serveur, sans remplacer le nom de l’artiste. Une indication près du nom des membres prend le relais pour les présences de connexion. Les titres expirent localement et sont effacés au changement de compte.
 
 **CopyStatusUrls** propose les liens d’activité dans le menu d’un utilisateur. Si le lien d’un bouton manque dans la présence, **Afficher le lien** demande les métadonnées à Discord pour le compte actif sur les versions compatibles. Vérifie l’adresse dans le panneau avant de la copier. Le module ne met pas en cache les liens demandés.
 
