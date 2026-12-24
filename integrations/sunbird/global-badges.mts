@@ -18,6 +18,9 @@ type UserMenu = { target: string; id: string; userId?: string; currentUserId?: s
 type Directory = Record<string, unknown>;
 type Section = { type: "text"; text: string; };
 type Page = { revoke(): void; };
+type ProfileHandle = { (): void; update?(userId?: string): void; };
+type Profile = { userId?: string; currentUserId?: string | null; };
+type Buttons = { type: "buttons"; buttons: { label: string; onPress(): void; }[]; };
 
 interface Host {
     discord?: { foregroundUser?(): string | null; };
@@ -27,6 +30,8 @@ interface Host {
     ui: {
         currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
         supportsRevocablePageOnClose?: true;
+        addProfileSection?(options: { title: string; render(context: Profile): string | null; }): ProfileHandle;
+        addProfileTab?(options: { title: string; render(context: Profile): (Section | Buttons)[]; }): ProfileHandle;
         addMenuAction?(options: {
             target: "user"; label: string; visible(context: UserMenu): boolean; onPress(context: UserMenu): void;
         }): () => void;
@@ -103,21 +108,23 @@ export function registerGlobalBadges(host: Host, defaults: Record<string, unknow
     let page: Page | undefined;
     let cache: { directory: Directory; ticket: object; cachedAt: number; } | undefined;
     let pending: Promise<Directory | undefined> | undefined;
+    let profile: ProfileHandle | undefined;
+    let tab: ProfileHandle | undefined;
 
     const settings = host.settings.define({
         globalBadgesEnabled: {
             type: "switch", title: "Consulter les badges communautaires", default: defaults.enabled === true,
             onChange() {
-                revoke();
+                refresh();
                 if (settings.globalBadgesEnabled !== true) cache = undefined;
             }
         },
         globalBadgesModStyle: {
             type: "select", title: "Nom du fournisseur", default: globalBadgeModStyles.find(({ value }) => value === defaults.showModStyle)?.value ?? "none",
-            options: Array.from(globalBadgeModStyles), onChange: revoke
+            options: Array.from(globalBadgeModStyles), onChange: refresh
         },
         ...Object.fromEntries(globalBadgeProviders.map(({ label, key, option }) => [key, {
-            type: "switch", title: "Afficher les badges de " + label, default: defaults[option] !== false, onChange: revoke
+            type: "switch", title: "Afficher les badges de " + label, default: defaults[option] !== false, onChange: refresh
         } satisfies Switch]))
     });
 
@@ -167,8 +174,14 @@ export function registerGlobalBadges(host: Host, defaults: Record<string, unknow
         if (!directory) return;
         const ticket = {};
         cache = { directory, ticket, cachedAt: now() };
+        profile?.update?.();
+        tab?.update?.();
         void sleep(directoryLifetime).then(() => {
-            if (cache?.ticket === ticket) cache = undefined;
+            if (cache?.ticket === ticket) {
+                cache = undefined;
+                profile?.update?.();
+                tab?.update?.();
+            }
         }, () => {});
         return directory;
     }
@@ -181,11 +194,50 @@ export function registerGlobalBadges(host: Host, defaults: Record<string, unknow
         return pending;
     }
 
+    function providers() {
+        return new Map(globalBadgeProviders.filter(({ key }) => settings[key] === true).map(({ mod, label }) => [mod, label]));
+    }
+
+    // Opening profiles never starts a download. Only the explicit button requests the full directory.
+    function profileRows({ userId, currentUserId }: Profile): (Section | Buttons)[] {
+        const place = foreground();
+        if (!place || !isSnowflake(userId) || (currentUserId != null && place.accountId !== currentUserId)) return [];
+        const selectedProviders = providers();
+        if (!selectedProviders.size) return [];
+        const age = cache && now() - cache.cachedAt;
+        if (cache && age !== undefined && age >= 0 && age < directoryLifetime) {
+            const rows = badgeSections(cache.directory, userId, selectedProviders, settings.globalBadgesModStyle);
+            return rows?.length ? rows : [];
+        }
+        return [{ type: "buttons", buttons: [{ label: "Charger les badges communautaires", onPress() {
+            const next = foreground();
+            if (next?.accountId !== place.accountId || next.channelId !== place.channelId || next.guildId !== place.guildId) return;
+            revoke();
+            selected = { ...place, userId };
+            void show(selected);
+        } }] }];
+    }
+
+    function refresh() {
+        revoke();
+        if (!active || settings.globalBadgesEnabled !== true) {
+            profile?.();
+            tab?.();
+            profile = tab = undefined;
+            return;
+        }
+        profile ??= ui.addProfileSection?.({ title, render(ctx) {
+            return profileRows(ctx).flatMap(row => row.type === "text" ? [row.text] : []).join(" · ") || null;
+        } });
+        tab ??= ui.addProfileTab?.({ title, render: profileRows });
+        profile?.update?.();
+        tab?.update?.();
+    }
+
     async function show(selection: Selection) {
         if (!current(selection)) return;
         try {
-            const selectedProviders = new Map(globalBadgeProviders.filter(({ key }) => settings[key] === true)
-                .map(({ mod, label }) => [mod, label]));
+            const selectedProviders = providers();
             const directory = selectedProviders.size ? await loadDirectory() : undefined;
             if (!current(selection)) return;
             const badges = selectedProviders.size
@@ -227,18 +279,19 @@ export function registerGlobalBadges(host: Host, defaults: Record<string, unknow
     });
     host.onAccountSwitch(accountId => {
         switchedAccount = isSnowflake(accountId) ? accountId : null;
-        revoke();
+        refresh();
     });
     host.onUnload(() => {
         if (!active) return;
         active = false;
-        revoke();
+        refresh();
         cache = undefined;
         remove();
     });
 
     return {
         title: "GlobalBadges",
+        refresh,
         description: "Consulte les badges communautaires depuis le menu utilisateur.",
         enabledSetting: "globalBadgesEnabled" as const
     };

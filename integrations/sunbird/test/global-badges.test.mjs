@@ -23,6 +23,7 @@ function fixture(defaults, overrides = {}) {
     let actor = account;
     let rawPlace = { currentUserId: account, channelId: channel, guildId: null };
     let menu;
+    const profile = {};
     let settings;
     let changeAccount;
     let dispose;
@@ -50,6 +51,8 @@ function fixture(defaults, overrides = {}) {
             currentPlace() { return rawPlace; },
             supportsRevocablePageOnClose: true,
             addMenuAction(spec) { menu = spec; return () => { removals++; }; },
+            addProfileSection(spec) { profile.section = spec; return () => { delete profile.section; }; },
+            addProfileTab(spec) { profile.tab = spec; return () => { delete profile.tab; }; },
             openRevocablePage(options) {
                 const view = { ...options, revoked: false };
                 pages.push(view);
@@ -71,6 +74,7 @@ function fixture(defaults, overrides = {}) {
     }
     return {
         module, values, pages, calls, notices, waits, context,
+        profile,
         get removals() { return removals; },
         visible(...args) { return menu.visible(context(...args)); },
         async press(...args) { menu.onPress(context(...args)); await flush(); },
@@ -82,6 +86,29 @@ function fixture(defaults, overrides = {}) {
         unload() { dispose(); }
     };
 }
+
+test("the profile uses cached badges and the author action needs explicit foreground consent", async () => {
+    const f = fixture({ enabled: true });
+    f.module.refresh();
+    const ctx = { userId: alice };
+    const load = f.profile.tab.render(ctx)[0].buttons[0];
+    assert.equal(f.profile.section.render(ctx), null);
+    assert.deepEqual(f.calls, []);
+    f.switchTo(alice);
+    load.onPress();
+    await flush();
+    assert.deepEqual(f.calls, []);
+    f.switchTo(account);
+    f.profile.tab.render(ctx)[0].buttons[0].onPress();
+    await flush();
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.profile.section.render(ctx), "Community member");
+    assert.equal(f.profile.tab.render(ctx)[0].text, "Community member");
+    f.set("globalBadgesShowNekocord", false);
+    assert.equal(f.profile.section.render(ctx), null);
+    f.set("globalBadgesEnabled", false);
+    assert.deepEqual(f.profile, {});
+});
 
 test("opens only explicitly requested community badges without sending a selected user ID or fetching badge art", async () => {
     const f = fixture();
