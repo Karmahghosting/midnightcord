@@ -18,7 +18,7 @@ function context(content = issue, overrides = {}) {
     };
 }
 
-function fixture({ enabled = true, without } = {}) {
+function fixture({ enabled = true, without, read } = {}) {
     const place = { currentUserId: actor, channelId: channel, guildId: guild };
     const state = { account: actor, removed: false, accessoryRemoved: false };
     const events = {}, pages = [], updates = [];
@@ -29,7 +29,7 @@ function fixture({ enabled = true, without } = {}) {
             state.showMessageEmbedsEnabled = spec.showMessageEmbedsEnabled.default;
             return state;
         } },
-        discord: { foregroundUser: () => state.account },
+        discord: { foregroundUser: () => state.account, getForForeground: read },
         ui: {
             currentPlace: () => ({ ...place }),
             addMessageAction(spec) { menu = spec; return () => { state.removed = true; }; },
@@ -90,6 +90,71 @@ test("selected links can be added and removed individually, with no network or o
     assert.equal(f.accessory.render(ctx), null);
     assert.deepEqual(f.updates, [message, message, message, message]);
     assert.deepEqual(ctx, original);
+});
+
+test("canonical Discord URLs match only the same public provider, item and playback offset", () => {
+    const f = fixture();
+    for (const [link, url] of [
+        ["https://youtu.be/AbCdef12_H3?t=1m12s", "https://www.youtube.com/watch?v=AbCdef12_H3&start=72"],
+        ["https://www.youtube.com/shorts/AbCdef12_H3", "https://www.youtube.com/watch?v=AbCdef12_H3"],
+        ["https://x.com/Sample/status/123456", "https://twitter.com/sample/status/123456"],
+        ["https://www.tiktok.com/@demo/video/42", "https://www.tiktok.com/@demo/video/42?enable_tiktok_webview=true"]
+    ]) {
+        const embeds = [{ url, title: "Exemple" }];
+        assert.equal(f.menu.visible(context(link, { flags: 4, embeds })), true);
+        assert.equal(f.menu.visible(context(link, { flags: 0, embeds })), false);
+        for (const wrong of [url + "0", url + "?token=private", url.replace("https://", "https://fake.")])
+            assert.equal(f.menu.visible(context(link, { flags: 4, embeds: [{ url: wrong, title: "Imposteur" }] })), false);
+    }
+});
+
+test("fetch missing metadata only from Discord on explicit request, then require another click before displaying", async () => {
+    const ctx = context(pageUrl, { flags: 4, author: { id: other } });
+    const reads = [];
+    const f = fixture({ read: async (...args) => {
+        reads.push(args);
+        return { status: 200, ok: true, text: () => JSON.stringify({ ...ctx.message, embeds: [{ title: "Article", url: pageUrl }] }) };
+    } });
+    f.show(ctx);
+    assert.deepEqual(reads, []);
+    f.press();
+    f.press();
+    await Promise.resolve();
+    assert.deepEqual(reads, [[actor, `/channels/${channel}/messages/${message}`]]);
+    assert.equal(f.pages.length, 2);
+    assert.equal(f.accessory.render(ctx), null);
+    f.press();
+    assert.equal(f.accessory.render(ctx).text, "example.test · Article");
+    f.show(ctx);
+    f.press();
+    assert.equal(f.accessory.render(ctx), null);
+    assert.equal(reads.length, 1);
+});
+
+test("reloaded metadata is discarded after account or message changes and cannot expose unrelated data", async () => {
+    const ctx = context(pageUrl, { flags: 4, author: { id: other } });
+    for (const fields of [
+        { author: { id: actor } }, { channel_id: other }, { guild_id: other }, { id: other },
+        { content: issue }, { deleted: true }, { flags: 0 }, { embeds: [{ title: "Non", url: issue }] },
+        { embeds: [{ title: "||secret||", url: pageUrl }] }
+    ]) {
+        const f = fixture({ read: async () => ({ status: 200, ok: true,
+            text: () => JSON.stringify({ ...ctx.message, embeds: [{ title: "Article", url: pageUrl }], ...fields }) }) });
+        f.show(ctx);
+        f.press();
+        await Promise.resolve();
+        assert.equal(f.pages.length, 1);
+        assert.equal(f.accessory.render(ctx), null);
+    }
+    for (const clear of [f => f.switchTo(other), f => f.disable(), f => f.events.update({ id: message, channel_id: channel })]) {
+        const f = fixture({ read: async () => ({ status: 200, ok: true, text: () => assert.fail("stale read") }) });
+        f.show(ctx);
+        f.press();
+        clear(f);
+        await Promise.resolve();
+        assert.ok(f.pages[0].closed);
+        assert.equal(f.pages.length, 1);
+    }
 });
 
 test("hidden metadata must match a literal URL and disappears if the native embed returns", () => {
