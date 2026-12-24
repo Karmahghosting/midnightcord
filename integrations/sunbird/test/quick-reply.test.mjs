@@ -17,7 +17,7 @@ const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "
 const json = value => Buffer.from(JSON.stringify(value));
 
 function fixture(t, {
-    enabled = true, mention = 2, exclude = true, privateChat = false, missing = false, failRegistration, defaultMention
+    enabled = true, mention = 2, exclude = true, privateChat = false, missing = false, failRegistration, defaultMention, openUrl
 } = {}) {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB); "
@@ -38,7 +38,7 @@ function fixture(t, {
             schema = spec;
             toggle = spec.quickReplyEnabled.onChange;
             settings.quickReplyIgnoreBlockedAndIgnored = spec.quickReplyIgnoreBlockedAndIgnored.default;
-            settings.quickReplyShouldMention = spec.quickReplyShouldMention.default;
+            settings.quickReplyShouldMention = spec.quickReplyShouldMention?.default;
             return settings;
         } },
         stores: { async sql(query, ...args) {
@@ -47,6 +47,7 @@ function fixture(t, {
             return db.prepare(query).all(...args);
         } },
         ui: {
+            openUrl,
             currentPlace: () => ({ ...place }),
             addShortcut(options) {
                 if (options.key === failRegistration) throw new Error("unavailable");
@@ -87,6 +88,7 @@ function fixture(t, {
         enable(next) { settings.quickReplyEnabled = next; toggle(); },
         exclude(next) { settings.quickReplyIgnoreBlockedAndIgnored = next; schema.quickReplyIgnoreBlockedAndIgnored.onChange(); },
         mention(value) { settings.quickReplyShouldMention = value; schema.quickReplyShouldMention.onChange(); },
+        follow(value) { settings.quickReplyFollowMessage = value; schema.quickReplyFollowMessage.onChange(); },
         move(next) { place.currentUserId = next; switchAccount(next); },
         waitQuery(promise) { queryGate = promise; },
         waitDraft(promise) { draftGate = promise; },
@@ -97,6 +99,57 @@ function fixture(t, {
         }
     };
 }
+
+test("the navigation-only SDK can browse with the keyboard without preparing or sending replies", async t => {
+    const opened = [];
+    const f = fixture(t, { missing: true, openUrl: url => opened.push(url) });
+    assert.equal(f.schema.quickReplyEnabled.default, false);
+    assert.equal(f.schema.quickReplyShouldMention, undefined);
+    assert.match(f.module.description, /ne prend pas en charge les brouillons/);
+    f.put(mid(1));
+    f.put(mid(2), { author: { id: other } });
+    f.relate(other, { type: 2 });
+    f.put(mid(3));
+    await f.press("up");
+    await f.press("up");
+    await f.press("down");
+    assert.deepEqual(opened, [3, 1, 3].map(i => `discord://-/channels/${guild}/${channel}/${mid(i)}`));
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.reads, []);
+});
+
+test("the follow option targets only the final verified reply and never opens a cleared draft", async t => {
+    const opened = [];
+    const f = fixture(t, { privateChat: true, openUrl: url => opened.push(url) });
+    f.put(mid(1));
+    f.put(mid(2));
+    f.put(mid(3));
+    await f.press("up");
+    assert.deepEqual(opened, []);
+    f.follow(true);
+    f.shortcuts.get("up")();
+    await f.press("up");
+    assert.deepEqual(opened, [`discord://-/channels/@me/${channel}/${mid(1)}`]);
+    await f.press("up");
+    assert.equal(f.pending, null);
+    assert.equal(opened.length, 1);
+});
+
+test("a channel switch while looking up a message or setting a pending reply cancels the jump", async t => {
+    for (const missing of [true, false]) {
+        const opened = [];
+        const f = fixture(t, { missing, openUrl: url => opened.push(url) });
+        const waiting = Promise.withResolvers();
+        f.put(mid(3));
+        if (missing) f.waitQuery(waiting.promise);
+        else { f.follow(true); f.waitWrite(waiting.promise); }
+        await f.press("up");
+        f.place.channelId = peer;
+        waiting.resolve();
+        await setImmediate();
+        assert.deepEqual(opened, []);
+    }
+});
 
 test("the native shortcut resolves each verified author with NoReplyMention in default mode only", async t => {
     const evaluated = [];
