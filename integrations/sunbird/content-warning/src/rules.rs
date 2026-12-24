@@ -3,6 +3,28 @@
 const MAX_UNITS: usize = 4_000;
 const MAX_RULES: usize = 128;
 const MAX_BYTES: usize = 8_192;
+pub(crate) const MAX_ATTACHMENTS: usize = 20;
+
+pub(crate) trait Attachment {
+    fn is_spoiler(&self) -> bool;
+    fn set_spoiler(&self, hidden: bool) -> bool;
+}
+
+// Keep existing spoiler flags intact. If the host refuses any edit, undo
+// only our own changes instead of concealing the caption but leaving a preview.
+pub(crate) fn conceal_message<A: Attachment>(attachments: &[A], caption: impl FnOnce() -> bool) {
+    if attachments.len() > MAX_ATTACHMENTS { return; }
+    let mut changed = Vec::new();
+    let ready = attachments.iter().all(|attachment| {
+        if attachment.is_spoiler() { return true; }
+        if !attachment.set_spoiler(true) { return false; }
+        changed.push(attachment);
+        true
+    });
+    if !ready || !caption() {
+        for attachment in changed { attachment.set_spoiler(false); }
+    }
+}
 
 pub(crate) struct Rules(Vec<String>);
 
@@ -95,6 +117,43 @@ impl Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    struct File(Cell<bool>, bool);
+    impl Attachment for File {
+        fn is_spoiler(&self) -> bool { self.0.get() }
+        fn set_spoiler(&self, hidden: bool) -> bool {
+            if !self.1 { return false; }
+            self.0.set(hidden);
+            true
+        }
+    }
+
+    #[test]
+    fn native_media_spoilers_preserve_the_original_flags_and_work_without_media() {
+        let files = [File(Cell::new(false), true), File(Cell::new(true), false)];
+        let mut calls = 0;
+        conceal_message(&files, || {
+            assert!(files.iter().all(File::is_spoiler));
+            calls += 1;
+            true
+        });
+        conceal_message::<File>(&[], || { calls += 1; true });
+        assert_eq!(calls, 2);
+        assert!(files.iter().all(File::is_spoiler));
+    }
+
+    #[test]
+    fn failed_edits_restore_only_new_spoilers_and_skip_incomplete_batches() {
+        let files = [File(Cell::new(false), true), File(Cell::new(true), true), File(Cell::new(false), false)];
+        conceal_message(&files, || panic!("attachment edit failed"));
+        assert!(!files[0].is_spoiler() && files[1].is_spoiler());
+        conceal_message(&files[..2], || false);
+        assert!(!files[0].is_spoiler() && files[1].is_spoiler());
+        let large: Vec<_> = (0..=MAX_ATTACHMENTS).map(|_| File(Cell::new(false), true)).collect();
+        conceal_message(&large, || panic!("too many attachments"));
+        assert!(!large.iter().any(File::is_spoiler));
+    }
 
     fn rules(input: &str) -> Rules {
         Rules::parse(input).unwrap().unwrap()

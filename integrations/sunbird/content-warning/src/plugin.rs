@@ -7,7 +7,7 @@ use rules::{Incoming, Rules, Source};
 use sunbird::plugin::{
     discord::{Interceptor, Method, Request, Response, Route},
     discord_write::intercept_responses,
-    entities::{Body, Message, MessageFlags},
+    entities::{Attachment, AttachmentFlags, Body, Message, MessageFlags},
     gateway::{Filter, Payload, Subscription},
     host::{current_user, foreground_user},
     json::{Kind, Value},
@@ -70,9 +70,22 @@ fn empty(field: Value) -> bool {
     field.kind() == Kind::Array && field.items().is_empty()
 }
 
-// A text spoiler cannot conceal the rest of a rich message. Skip incomplete
-// updates and non-text rows rather than removing any data or media.
-fn plain(message: &Message, source: Source) -> bool {
+impl rules::Attachment for Attachment {
+    fn is_spoiler(&self) -> bool {
+        self.flags().contains(AttachmentFlags::IS_SPOILER)
+            || self.filename().is_some_and(|name| name.starts_with("SPOILER_"))
+    }
+
+    fn set_spoiler(&self, hidden: bool) -> bool {
+        let mut flags = self.flags();
+        flags.set(AttachmentFlags::IS_SPOILER, hidden);
+        self.set_flags(flags).is_ok()
+    }
+}
+
+// Embeds and interactive content cannot be covered by an attachment flag.
+// Skip those rows and partial edits whose attachment list is unavailable.
+fn eligible(message: &Message, source: Source) -> bool {
     let json = message.json();
     let row = Incoming {
         id: message.id(),
@@ -92,7 +105,7 @@ fn plain(message: &Message, source: Source) -> bool {
     {
         return false;
     }
-    ["attachments", "embeds"].iter().all(|key| json.get(key).is_some_and(empty))
+    json.get("embeds").is_some_and(empty)
         && ["components", "sticker_items", "stickers", "message_snapshots", "mentions", "mention_roles"]
             .iter().all(|key| json.get(key).is_none_or(empty))
         && ["poll", "deleted_at", "call", "activity"].iter()
@@ -104,9 +117,17 @@ fn plain(message: &Message, source: Source) -> bool {
 fn apply(rules: &Rules, source: Source, message: &Message) {
     let Some(content) = message.content() else { return };
     let Some(hidden) = rules.conceal(&content) else { return };
-    if plain(message, source) && account() == Some(source.owner) {
-        let _ = message.set_content(&hidden);
-    }
+    if !eligible(message, source) { return; }
+    let Some(raw) = message.json().get("attachments").filter(|v| v.kind() == Kind::Array) else { return };
+    let files = raw.items();
+    if files.len() > rules::MAX_ATTACHMENTS || files.iter().any(|file| {
+        file.get("flags").is_some_and(|f| f.kind() != Kind::Number || f.unsigned().is_none())
+    }) { return; }
+    let attachments = message.attachments();
+    if files.len() != attachments.len() || attachments.iter().any(|a| a.id().is_none_or(|id| id == 0))
+        || account() != Some(source.owner)
+    { return; }
+    rules::conceal_message(&attachments, || message.set_content(&hidden).is_ok());
 }
 
 struct MidnightcordContentWarning;
@@ -116,7 +137,7 @@ struct MidnightcordContentWarning;
     enabled: false,
     grants: [rewrite, discord_write],
     settings: Options,
-    description: "Masque localement les messages reçus en texte simple contenant une expression choisie. Clique sur le spoiler pour les lire.",
+    description: "Masque localement le texte et les fichiers joints quand le texte contient une expression choisie. Clique sur chaque spoiler pour le révéler.",
     author: "Midnightcord, port de ContentWarning par camila314",
     version: "0.1.0",
 )]
