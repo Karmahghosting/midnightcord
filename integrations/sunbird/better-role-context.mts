@@ -9,8 +9,8 @@ import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
 import { collectGuildRoleMembers } from "./clickable-roles.mts";
 
-type Scope = { account: string; guild: string; channel: string | null; };
-type Context = { target: string; id: string; guildId?: string; currentUserId?: string | null; };
+type Scope = { account: string; guild: string; channel: string | null; member?: string; };
+type Context = { target: string; id: string; guildId?: string; userId?: string; currentUserId?: string | null; };
 type Role = { id: string; name: string; position: number; color?: string; icon?: string; };
 type IconFormat = "png" | "webp" | "jpg";
 type Button = { label: string; onPress(): void; };
@@ -29,12 +29,15 @@ type Management = { guildName: string; authority: string; roles: EditableRole[];
 interface Host {
     stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
     discord?: {
+        foregroundUser?(): string | null;
+        canReadForForeground?(path: string): boolean;
         getForForeground?(account: string, path: string): Promise<ReadResponse>;
         canPatchForForeground?(path: string): boolean;
         patchForForeground?(account: string, path: string, body: RoleChange): Promise<ReadResponse>;
     };
     settings: { define(schema: {
         betterRoleContextEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
+        betterRoleContextOpen: { type: "button"; title: string; onPress(): void; };
         betterRoleContextIconFormat?: {
             type: "select"; title: string; default: IconFormat;
             options: readonly { label: string; value: IconFormat; }[]; onChange(): void;
@@ -48,7 +51,7 @@ interface Host {
         supportsPageImages?: boolean;
         currentPlace?(): { currentUserId?: string | null; guildId?: string | null; channelId?: string | null; };
         addMenuAction?(options: {
-            target: "guild"; label: string; visible(context: Context): boolean; onPress(context: Context): void;
+            target: "guild" | "user"; label: string; visible(context: Context): boolean; onPress(context: Context): void;
         }): () => void;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         copy?(text: string): void;
@@ -57,6 +60,8 @@ interface Host {
 }
 
 const title = "Couleurs et icônes de rôles";
+const openLabel = "Voir les rôles du serveur actif";
+const memberTitle = "Voir les rôles de ce membre";
 const unavailable = "Impossible de lire les rôles de ce serveur.";
 const maxResponse = 1_048_576;
 const maxRoles = 512;
@@ -161,9 +166,11 @@ function rolesFrom(text: string, guild: string, showIcons: boolean): Role[] | un
         const { position } = role;
         if (!name || name.length > 100 || typeof position !== "number" || !Number.isInteger(position)
             || position < 0 || position > 1_000_000) continue;
-        const color = readColor(role.colors === undefined ? role.color : object(role.colors)?.primary_color);
+        const primary = role.colors === undefined ? role.color : object(role.colors)?.primary_color;
+        if (primary !== undefined && !rgb(primary)) continue;
+        const color = readColor(primary);
         const icon = showIcons && typeof role.icon === "string" && iconHash.test(role.icon) ? role.icon : undefined;
-        if (color || icon) result.push({ id: role.id, name, position, color, icon });
+        result.push({ id: role.id, name, position, color, icon });
     }
     return result.sort((first, second) => second.position - first.position || first.id.length - second.id.length || first.id.localeCompare(second.id));
 }
@@ -174,10 +181,14 @@ function sameScope(first: Scope | undefined, second: Scope | undefined) {
 
 export function registerBetterRoleContext(host: Host, defaults: { enabled?: boolean; roleIconFileFormat?: IconFormat; } = {}) {
     const { discord, ui } = host;
-    if (ui.supportsRevocablePageOnClose !== true || typeof ui.currentPlace !== "function" || typeof ui.addMenuAction !== "function"
+    if (ui.supportsRevocablePageOnClose !== true || typeof ui.currentPlace !== "function"
         || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function" || typeof discord?.getForForeground !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
-    const get = discord.getForForeground.bind(discord);
+    const read = discord.getForForeground.bind(discord);
+    const get = (account: string, path: string) => {
+        if (discord.canReadForForeground && !discord.canReadForForeground(path)) throw new Error(unavailable);
+        return read(account, path);
+    };
     const patch = ui.supportsRevocablePageInput === true && typeof discord.patchForForeground === "function"
         ? discord.patchForForeground.bind(discord) : undefined;
     const getPlace = ui.currentPlace.bind(ui);
@@ -194,8 +205,9 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
     let page: Page | undefined;
     const settings = host.settings.define({
         betterRoleContextEnabled: {
-            type: "switch", title: "Couleurs et icônes de rôles dans le menu du serveur", default: defaults.enabled === true, onChange: invalidate
+            type: "switch", title: "Consulter les rôles du serveur et des membres", default: defaults.enabled === true, onChange: invalidate
         },
+        betterRoleContextOpen: { type: "button", title: openLabel, onPress: browse },
         ...(showIcons && {
             betterRoleContextIconFormat: {
                 type: "select" as const, title: "Format d’aperçu des icônes de rôles",
@@ -210,15 +222,18 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
         try {
             const { currentUserId: account, guildId: guild, channelId: channel } = getPlace();
             if (isSnowflake(account) && isSnowflake(guild) && (channel == null || isSnowflake(channel))
+                && (!discord?.foregroundUser || discord.foregroundUser() === account)
                 && (observedAccount === undefined || observedAccount === account)) return { account, guild, channel: channel ?? null };
         } catch { }
     }
 
-    function scopeFromMenu(context: Context) {
+    function scopeFromMenu(context: Context, target: "guild" | "user") {
         const scope = foreground();
-        if (scope && context.target === "guild" && context.id === scope.guild
-            && (context.guildId === undefined || context.guildId === scope.guild)
-            && (context.currentUserId == null || context.currentUserId === scope.account)) return scope;
+        if (!scope || context.target !== target || (context.guildId !== undefined && context.guildId !== scope.guild)
+            || (context.currentUserId != null && context.currentUserId !== scope.account)) return;
+        if (target === "guild") return context.id === scope.guild ? scope : undefined;
+        if (scope.channel && context.currentUserId === scope.account && isSnowflake(context.id)
+            && (context.userId === undefined || context.userId === context.id)) return { ...scope, member: context.id };
     }
 
     function closePage() {
@@ -278,7 +293,7 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
                 onPress() { if (valid()) detail(scope, roles, index, role); }
             }));
             const navigation: Button[] = [];
-            if (canEditRoles(scope, roles)) navigation.push({ label: "Modifier un rôle", onPress() { if (valid()) void beginEdit(scope, roles, index, valid); } });
+            if (!scope.member && canEditRoles(scope, roles)) navigation.push({ label: "Modifier un rôle", onPress() { if (valid()) void beginEdit(scope, roles, index, valid); } });
             if (index > 0) navigation.push({ label: "Rôles précédents", onPress() { if (valid()) list(scope, roles, index - pageSize); } });
             if (index + pageSize < roles.length) {
                 navigation.push({ label: "Rôles suivants", onPress() { if (valid()) list(scope, roles, index + pageSize); } });
@@ -286,7 +301,7 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
             const sections: Section[] = roleButtons.length ? [{ type: "buttons", buttons: roleButtons }] : [];
             if (navigation.length) sections.push({ type: "buttons", buttons: navigation });
             return sections;
-        });
+        }, scope.member ? memberTitle : title);
     }
 
     async function readManagement(scope: Scope, valid: () => boolean) {
@@ -306,7 +321,8 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
             const verified = await readManagement(scope, valid);
             if (!valid()) return;
             if (!verified) return notice(permissionMissing);
-            const proof = { ...verified, roles: verified.roles.filter(role => canEdit(scope, role.id)) };
+            const proof = { ...verified, roles: verified.roles.filter(role => canEdit(scope, role.id)
+                && (!scope.member || gallery.some(item => item.id === role.id))) };
             if (!proof.roles.length) return notice("Aucun rôle modifiable sous ton rôle le plus élevé.");
             const back = () => list(scope, gallery, galleryPage);
             function show(index = 0) {
@@ -450,6 +466,11 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
                     sections.push({ type: "image", title: "Icône du rôle", url, width: 128, height: 128 });
                 } else buttons.push({ label: "Voir l’icône", onPress() { if (valid()) detail(scope, roles, index, role, true); } });
             }
+            buttons.push({ label: "Copier l’identifiant du rôle", onPress() {
+                if (!valid()) return;
+                try { copy(role.id); notice("Identifiant du rôle copié."); }
+                catch { notice("Impossible de copier l’identifiant du rôle."); }
+            } });
             if (canEdit(scope, role.id)) buttons.push({ label: "Modifier ce rôle", onPress() { if (valid()) void beginEdit(scope, roles, index, valid, role.id); } });
             buttons.push({ label: "Retour aux rôles", onPress() { if (valid()) list(scope, roles, index); } });
             sections.push({ type: "buttons", buttons });
@@ -460,6 +481,24 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
     async function readRoles(scope: Scope) {
         reading = scope;
         try {
+            let assigned: Set<string> | undefined;
+            if (scope.member) {
+                const memberResponse = await get(scope.account, `/guilds/${scope.guild}/members/${scope.member}`);
+                if (!current(scope)) return;
+                const member = parseResponse(memberResponse);
+                if (!member || object(member.user)?.id !== scope.member || (member.guild_id !== undefined && member.guild_id !== scope.guild)
+                    || !Array.isArray(member.roles) || member.roles.length > maxRoles || !member.roles.every(isSnowflake)
+                    || new Set(member.roles).size !== member.roles.length || member.roles.includes(scope.guild)) {
+                    invalidate();
+                    return notice("Impossible de vérifier les rôles de ce membre sur le serveur actif.");
+                }
+                assigned = new Set(member.roles);
+                if (!assigned.size) {
+                    invalidate();
+                    return notice("Ce membre n’a aucun rôle sur le serveur actif.");
+                }
+                if (!current(scope)) return;
+            }
             const response = await get(scope.account, "/guilds/" + scope.guild + "/roles");
             if (!current(scope)) return;
             if (!response.ok || response.status !== 200) {
@@ -467,9 +506,10 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
                 invalidate();
                 return;
             }
-            const roles = rolesFrom(response.text(), scope.guild, showIcons);
-            if (!roles || (!roles.length && !canEditRoles(scope, roles))) {
-                notice(roles ? "Aucune couleur ou icône de rôle disponible pour ce serveur." : unavailable);
+            const catalog = rolesFrom(response.text(), scope.guild, showIcons);
+            const roles = assigned ? catalog?.filter(role => assigned.has(role.id)) : catalog;
+            if (!roles || (assigned && roles.length !== assigned.size) || (!roles.length && !canEditRoles(scope, roles))) {
+                notice(!assigned && roles ? "Aucun rôle disponible pour ce serveur." : unavailable);
                 invalidate();
                 return;
             }
@@ -481,25 +521,48 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
         }
     }
 
-    const removeAction = ui.addMenuAction({
-        target: "guild", label: title,
-        visible(context) {
-            offered = scopeFromMenu(context);
-            return offered !== undefined;
-        },
-        onPress(context) {
-            const scope = offered;
-            if (!scope || !sameScope(scope, scopeFromMenu(context)) || reading) return;
-            invalidate();
-            selected = scope;
-            void readRoles(scope);
-        }
-    });
+    function start(scope: Scope) {
+        if (reading || editing) return;
+        invalidate();
+        selected = scope;
+        void readRoles(scope);
+    }
+
+    function browse() {
+        const scope = foreground();
+        if (scope) start(scope);
+        else if (active && settings.betterRoleContextEnabled) notice("Ouvre un serveur pour consulter ses rôles.");
+    }
+
+    function addAction(target: "guild" | "user", label: string) {
+        try {
+            return ui.addMenuAction?.({
+                target, label,
+                visible(context) {
+                    offered = scopeFromMenu(context, target);
+                    return offered !== undefined;
+                },
+                onPress(context) {
+                    const scope = offered;
+                    offered = undefined;
+                    const fresh = scopeFromMenu(context, target);
+                    if (scope && sameScope(scope, fresh) && scope.member === fresh?.member) start(scope);
+                }
+            });
+        } catch { }
+    }
+
+    const removeMember = addAction("user", memberTitle);
+    const removeAction = addAction("guild", title);
     host.onAccountSwitch(account => { observedAccount = account; invalidate(); });
     host.onUnload(() => {
         active = false;
         invalidate();
-        try { removeAction(); } catch { }
+        try { removeMember?.(); } catch { }
+        try { removeAction?.(); } catch { }
     });
-    return { title: "BetterRoleContext", description: "Copie la couleur d’un rôle ou ouvre son icône depuis le menu du serveur actif." };
+    return {
+        title: "BetterRoleContext", description: "Consulte les rôles du serveur ou d’un membre et copie leur identifiant ou leur couleur.",
+        enabledSetting: "betterRoleContextEnabled" as const, buttons: [{ label: openLabel, onPress: browse }]
+    };
 }

@@ -15,19 +15,23 @@ const icon = "0123456789abcdef0123456789abcdef";
 const role = (extras = {}) => ({ id: roleId, name: "Guide", position: 3, color: 0x1234, icon, ...extras });
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture({ enabled = true, showIcons = true, readGate, status = 200, roles = [role()], format = "png", stores } = {}) {
+function fixture({ enabled = true, showIcons = true, readGate, status = 200, roles = [role()], format = "png",
+    stores, menus = true, canReadForForeground, foregroundUser, member = { user: { id: other }, guild_id: guild, roles: [roleId] } } = {}) {
     const place = { currentUserId: account, guildId: guild, channelId: channel };
     const queries = [];
     const pages = [];
     const copies = [];
     const notices = [];
     const settings = { betterRoleContextEnabled: enabled, betterRoleContextIconFormat: format };
-    let schema, action, switchAccount, unload, removed;
+    let schema, action, memberAction, switchAccount, unload, removed, removedMember;
     const module = registerBetterRoleContext({
         stores,
-        discord: { async getForForeground(account, path) {
+        discord: { canReadForForeground, foregroundUser, async getForForeground(account, path) {
             queries.push({ account, path });
-            await readGate?.();
+            await readGate?.(path);
+            if (path === "/guilds/" + guild + "/members/" + other) {
+                return { status, ok: status === 200, text: () => JSON.stringify(member) };
+            }
             return { status, ok: status === 200, text: () => typeof roles === "string" ? roles : JSON.stringify(roles) };
         } },
         settings: { define(value) { schema = value; return settings; } },
@@ -37,10 +41,14 @@ function fixture({ enabled = true, showIcons = true, readGate, status = 200, rol
             supportsRevocablePageOnClose: true,
             supportsPageImages: showIcons,
             currentPlace: () => ({ ...place }),
-            addMenuAction(options) {
+            ...(menus && { addMenuAction(options) {
+                if (options.target === "user") {
+                    memberAction = options;
+                    return () => { removedMember = true; };
+                }
                 action = options;
                 return () => { removed = true; };
-            },
+            } }),
             openRevocablePage(options) {
                 const shown = { ...options, revoked: false };
                 pages.push(shown);
@@ -52,7 +60,8 @@ function fixture({ enabled = true, showIcons = true, readGate, status = 200, rol
     }, { enabled, roleIconFileFormat: format });
     const context = (patch = {}) => ({ target: "guild", id: guild, guildId: guild, currentUserId: place.currentUserId, ...patch });
     return {
-        module, action, place, context, queries, pages, copies, notices, schema, unload, switchAccount, settings,
+        module, action, memberAction, place, context, queries, pages, copies, notices, schema, unload, switchAccount, settings,
+        get removedMember() { return removedMember; },
         get removed() { return removed; },
         async open() {
             const row = context();
@@ -121,9 +130,9 @@ test("supports a color-only host without exposing the image setting", async () =
     const f = fixture({ showIcons: false, roles: [role(), role({ id: other, name: "Icône seule", color: 0 })] });
     assert.equal(f.schema.betterRoleContextIconFormat, undefined);
     await f.open();
-    assert.deepEqual(f.pages[0].sections[0].buttons.map(button => button.label), ["Guide"]);
+    assert.deepEqual(f.pages[0].sections[0].buttons.map(button => button.label), ["Guide", "Icône seule"]);
     f.press("Guide");
-    assert.deepEqual(f.pages.at(-1).sections[1].buttons.map(button => button.label), ["Copier #001234", "Retour aux rôles"]);
+    assert.deepEqual(f.pages.at(-1).sections[1].buttons.map(button => button.label), ["Copier #001234", "Copier l’identifiant du rôle", "Retour aux rôles"]);
     f.press("Copier #001234");
     assert.deepEqual(f.copies, ["#001234"]);
 });
@@ -153,9 +162,9 @@ test("does not display synthetic URLs, @everyone or invalid role data", async ()
         role({ id: "723456789012345678", name: "Couleur invalide", icon: null, color: 0x1000000 })
     ] });
     await f.open();
-    assert.deepEqual(f.pages[0].sections[0].buttons.map(button => button.label), ["Sûr"]);
+    assert.deepEqual(f.pages[0].sections[0].buttons.map(button => button.label), ["Sûr", "Pas de couleur"]);
     f.press("Sûr");
-    assert.deepEqual(f.pages.at(-1).sections[1].buttons.map(button => button.label), ["Copier #000007", "Retour aux rôles"]);
+    assert.deepEqual(f.pages.at(-1).sections[1].buttons.map(button => button.label), ["Copier #000007", "Copier l’identifiant du rôle", "Retour aux rôles"]);
     assert.doesNotMatch(JSON.stringify(f.pages), /evil|usurpation|@everyone/u);
 });
 
@@ -163,7 +172,7 @@ test("keeps an icon-only role and does not fall back through a declared unset pr
     const f = fixture({ roles: [role({ colors: { primary_color: 0 }, color: 0xff0000 })] });
     await f.open();
     f.press("Guide");
-    assert.deepEqual(f.pages.at(-1).sections[1].buttons.map(button => button.label), ["Voir l’icône", "Retour aux rôles"]);
+    assert.deepEqual(f.pages.at(-1).sections[1].buttons.map(button => button.label), ["Voir l’icône", "Copier l’identifiant du rôle", "Retour aux rôles"]);
     f.press("Voir l’icône");
     assert.equal(f.pages.at(-1).sections.find(section => section.type === "image").width, 128);
     assert.deepEqual(f.copies, []);
@@ -244,4 +253,100 @@ test("revokes old native buttons on navigation, close, account switch, setting c
 
 test("skips hosts without the documented active-account GET and revocable pages", () => {
     assert.equal(registerBetterRoleContext({ settings: { define() { assert.fail(); } }, ui: {} }), undefined);
+});
+
+test("settings and Backpack can open plain roles without menu support and copy the exact ID on request", async () => {
+    const f = fixture({ menus: false, roles: [role({ color: 0, icon: null })] });
+    assert.equal(f.module.buttons[0].onPress, f.schema.betterRoleContextOpen.onPress);
+    f.place.guildId = null;
+    f.schema.betterRoleContextOpen.onPress();
+    assert.equal(f.queries.length, 0);
+    assert.match(f.notices[0], /Ouvre un serveur/u);
+    f.place.guildId = guild;
+    f.schema.betterRoleContextOpen.onPress();
+    await flush();
+    f.press("Guide");
+    const buttons = f.pages.at(-1).sections[1].buttons;
+    assert.deepEqual(buttons.map(button => button.label), ["Copier l’identifiant du rôle", "Retour aux rôles"]);
+    assert.deepEqual(f.copies, []);
+    buttons[0].onPress();
+    f.place.guildId = other;
+    buttons[0].onPress();
+    assert.deepEqual(f.copies, [roleId]);
+});
+
+const memberContext = { target: "user", id: other, userId: other, currentUserId: account };
+
+test("the foreground account and each native read grant are checked before querying a member or roles", async () => {
+    const stale = fixture({ foregroundUser: () => other });
+    assert.equal(stale.memberAction.visible(memberContext), false);
+    stale.schema.betterRoleContextOpen.onPress();
+    assert.deepEqual(stale.queries, []);
+    for (const blocked of ["/members/" + other, "/roles"]) {
+        const checks = [];
+        const f = fixture({ canReadForForeground(path) { checks.push(path); return !path.endsWith(blocked); } });
+        f.memberAction.visible(memberContext);
+        assert.deepEqual(checks, []);
+        f.memberAction.onPress(memberContext);
+        await flush();
+        assert.equal(checks.at(-1), "/guilds/" + guild + blocked);
+        assert.equal(f.queries.length, blocked === "/roles" ? 1 : 0);
+        assert.deepEqual(f.pages, []);
+    }
+});
+
+test("member menu resolves only the selected member's current roles before opening the same actions", async () => {
+    const f = fixture({ roles: [role(), role({ id: channel, name: "Non attribué" })] });
+    assert.equal(f.memberAction.visible(memberContext), true);
+    assert.deepEqual(f.queries, []);
+    f.memberAction.onPress(memberContext);
+    f.memberAction.onPress(memberContext);
+    await flush();
+    assert.deepEqual(f.queries, [
+        { account, path: "/guilds/" + guild + "/members/" + other },
+        { account, path: "/guilds/" + guild + "/roles" }
+    ]);
+    assert.deepEqual(f.pages[0].sections[0].buttons.map(button => button.label), ["Guide"]);
+    f.press("Guide");
+    f.press("Copier #001234");
+    f.press("Copier l’identifiant du rôle");
+    f.press("Voir l’icône");
+    assert.deepEqual(f.copies, ["#001234", roleId]);
+    assert.equal(f.pages.at(-1).sections[1].type, "image");
+    f.unload();
+    assert.equal(f.removedMember, true);
+});
+
+test("invalid or changed user selections never trigger a request", () => {
+    const f = fixture();
+    for (const patch of [{ target: "guild" }, { id: "@me" }, { guildId: other }, { userId: account }, { currentUserId: null }]) {
+        assert.equal(f.memberAction.visible({ ...memberContext, ...patch }), false);
+    }
+    assert.equal(f.memberAction.visible(memberContext), true);
+    f.memberAction.onPress({ ...memberContext, id: account, userId: account });
+    f.memberAction.onPress(memberContext);
+    assert.equal(f.queries.length, 0);
+});
+
+test("member role reads stop on a bad membership or an account switch before the catalog arrives", async () => {
+    for (const patch of [{ user: { id: account } }, { guild_id: account }, { roles: [roleId, roleId] }, { roles: [guild] },
+        { roles: [] }, { roles: ["../"] }]) {
+        const f = fixture({ member: { user: { id: other }, roles: [roleId], ...patch } });
+        f.memberAction.visible(memberContext);
+        f.memberAction.onPress(memberContext);
+        await flush();
+        assert.equal(f.queries.length, 1);
+        assert.equal(f.pages.length, 0);
+    }
+    const gate = Promise.withResolvers();
+    const f = fixture({ readGate: path => path.endsWith("/roles") ? gate.promise : undefined });
+    f.memberAction.visible(memberContext);
+    f.memberAction.onPress(memberContext);
+    await flush();
+    assert.equal(f.queries.length, 2);
+    f.switchAccount(other);
+    f.switchAccount(account);
+    gate.resolve();
+    await flush();
+    assert.deepEqual(f.pages, []);
 });
