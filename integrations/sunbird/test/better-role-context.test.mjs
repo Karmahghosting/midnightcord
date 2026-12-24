@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { registerBetterRoleContext } from "../better-role-context.mts";
@@ -14,7 +15,7 @@ const icon = "0123456789abcdef0123456789abcdef";
 const role = (extras = {}) => ({ id: roleId, name: "Guide", position: 3, color: 0x1234, icon, ...extras });
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture({ enabled = true, showIcons = true, readGate, status = 200, roles = [role()], format = "png" } = {}) {
+function fixture({ enabled = true, showIcons = true, readGate, status = 200, roles = [role()], format = "png", stores } = {}) {
     const place = { currentUserId: account, guildId: guild, channelId: channel };
     const queries = [];
     const pages = [];
@@ -23,6 +24,7 @@ function fixture({ enabled = true, showIcons = true, readGate, status = 200, rol
     const settings = { betterRoleContextEnabled: enabled, betterRoleContextIconFormat: format };
     let schema, action, switchAccount, unload, removed;
     const module = registerBetterRoleContext({
+        stores,
         discord: { async getForForeground(account, path) {
             queries.push({ account, path });
             await readGate?.();
@@ -65,6 +67,32 @@ function fixture({ enabled = true, showIcons = true, readGate, status = 200, rol
         }
     };
 }
+
+test("the guild menu lists cached holders only, even when I do not have the selected role", async t => {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    for (const table of ["meta", "guilds", "members", "users"]) db.exec("CREATE TABLE " + table + " (k TEXT PRIMARY KEY, v TEXT)");
+    const put = (table, key, item) => db.prepare("INSERT INTO " + table + " VALUES (?,?)").run(key, JSON.stringify(item));
+    const padded = guild.padStart(20, "0");
+    put("meta", "me", { id: account });
+    put("guilds", padded, { id: guild, roles: [role()] });
+    for (const [user_id, roles, nick] of [[account, [], "Moi"], [other, [roleId], "Lou"], [channel, [], "Hors rôle"]])
+        put("members", padded + ":" + user_id.padStart(20, "0"), { user_id, guild_id: guild, roles, nick });
+    const f = fixture({ stores: { async sql(query, ...args) {
+        return db.prepare(query).all(Object.fromEntries(args.map((a, i) => ["?" + (i + 1), a])));
+    } } });
+    await f.open();
+    f.press("Guide");
+    f.press("Voir les membres en cache");
+    await flush();
+    assert.equal(f.pages.at(-1).sections[0].text, "Lou");
+    f.press("Retour au rôle");
+    db.exec("DELETE FROM meta");
+    f.press("Voir les membres en cache");
+    await flush();
+    assert.equal(f.pages.at(-1).sections[0].text, "Guide");
+    assert.match(f.notices.at(-1), /Impossible/u);
+});
 
 test("copies the color and opens the exact Discord icon only after explicit native actions", async () => {
     const f = fixture({ format: "webp", roles: [role({ colors: { primary_color: 0xa2b4c6, secondary_color: 0xfedcba } })] });

@@ -43,7 +43,7 @@ const rolesPerPage = 7;
 
 // The authorized identity is the precise foreground account, guild and explicitly chosen member.
 // This query returns only the role list that can be shown for that member.
-const selectedRoles = `
+const selectedRoles = (guildMenu = false) => `
 WITH verified AS (
     SELECT 1 FROM meta WHERE k = 'me' AND CASE WHEN LENGTH(CAST(v AS BLOB)) <= 65536 AND JSON_VALID(CAST(v AS TEXT))
         THEN JSON_EXTRACT(CAST(v AS TEXT), '$.id') END = ?1
@@ -68,9 +68,9 @@ WITH verified AS (
         AND (JSON_TYPE(doc, '$.id') IS NULL OR CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?5)
         AND (JSON_TYPE(doc, '$.properties.id') IS NULL OR CAST(JSON_EXTRACT(doc, '$.properties.id') AS TEXT) = ?5)
 ), assigned AS (
-    SELECT CAST(items.value AS TEXT) AS id FROM member CROSS JOIN JSON_EACH(member.roles) AS items
+    ${guildMenu ? "SELECT ?6 AS id FROM member WHERE ?4 = ?1 AND ?6 <> ?5" : `SELECT CAST(items.value AS TEXT) AS id FROM member CROSS JOIN JSON_EACH(member.roles) AS items
     WHERE items.type IN ('text', 'integer') AND CAST(items.value AS TEXT) <> ?5
-    GROUP BY id HAVING COUNT(*) = 1
+    GROUP BY id HAVING COUNT(*) = 1`}
 ), entries AS (
     SELECT CASE WHEN role.type = 'object' THEN role.value END AS doc FROM guild_roles CROSS JOIN JSON_EACH(guild_roles.roles) AS role
     LIMIT ${maxRoleRows + 1}
@@ -85,13 +85,13 @@ WITH verified AS (
     FROM entries JOIN assigned ON assigned.id = CAST(JSON_EXTRACT(entries.doc, '$.id') AS TEXT)
     WHERE EXISTS (SELECT 1 FROM source) AND JSON_TYPE(entries.doc, '$.id') IN ('text', 'integer')
 )`;
-const roleListSql = selectedRoles + `
+const roleListSql = selectedRoles() + `
 SELECT 'source' AS kind, id, NULL AS name, NULL AS position FROM source
 UNION ALL SELECT 'role', id, name, position FROM matches;`;
 
 // The bounded range starts at this guild's exact storage-key prefix. Nicknames and user names
 // are projected only for matching membership rows, without returning users from another role.
-const roleMembersSql = selectedRoles + `
+const roleMembersSql = (guildMenu: boolean) => selectedRoles(guildMenu) + `
 , role AS (
     SELECT id, name, position FROM matches WHERE id = ?6 AND (SELECT COUNT(*) FROM matches WHERE id = ?6) = 1
 ), loaded AS (
@@ -130,7 +130,7 @@ function sameScope(left: Scope | undefined, right: Scope | undefined) {
     return !!left && left.account === right?.account && left.guild === right.guild && left.channel === right.channel && left.user === right.user;
 }
 
-function args({ account, guild, user }: Scope) {
+function args({ account, guild, user }: Omit<Scope, "channel">) {
     const guildKey = guild.padStart(20, "0");
     return [account, guildKey, `${guildKey}:${user.padStart(20, "0")}`, user, guild];
 }
@@ -155,8 +155,14 @@ async function collectRoles(store: NonNullable<Host["stores"]>, scope: Scope) {
     return roles.sort((first, second) => second.position - first.position || first.id.length - second.id.length || (first.id < second.id ? -1 : 1));
 }
 
-async function collectMembers(store: NonNullable<Host["stores"]>, scope: Scope, role: Role) {
-    const rows = await store.sql<Row>(roleMembersSql, ...args(scope), role.id);
+export function collectGuildRoleMembers(store: NonNullable<Host["stores"]>, account: string, guild: string, role: Role) {
+    // The guild menu chooses a role directly. Verify the current user's own
+    // membership rather than requiring them to hold the role they inspect.
+    return collectMembers(store, { account, guild, user: account }, role, true);
+}
+
+async function collectMembers(store: NonNullable<Host["stores"]>, scope: Omit<Scope, "channel">, role: Role, guildMenu = false) {
+    const rows = await store.sql<Row>(roleMembersSql(guildMenu), ...args(scope), role.id);
     const actual = readRole(rows[0], scope.guild);
     if (actual?.id !== role.id || rows.length > maxMembers + 3) throw new Error();
     const bounded = rows[1]?.kind === "bounded" && rows[1].id === "1";

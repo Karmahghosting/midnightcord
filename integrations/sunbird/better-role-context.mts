@@ -7,6 +7,7 @@
 import { allowsForegroundPatch } from "./command-account.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
+import { collectGuildRoleMembers } from "./clickable-roles.mts";
 
 type Scope = { account: string; guild: string; channel: string | null; };
 type Context = { target: string; id: string; guildId?: string; currentUserId?: string | null; };
@@ -26,6 +27,7 @@ type EditableRole = ManagementRole & { name: string; colors: RoleColors; };
 type Management = { guildName: string; authority: string; roles: EditableRole[]; };
 
 interface Host {
+    stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
     discord?: {
         getForForeground?(account: string, path: string): Promise<ReadResponse>;
         canPatchForForeground?(path: string): boolean;
@@ -403,10 +405,34 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
         finally { editing = false; }
     }
 
+    async function showMembers(scope: Scope, roles: Role[], index: number, role: Role, valid: () => boolean) {
+        if (!valid() || !host.stores) return;
+        try {
+            const result = await collectGuildRoleMembers(host.stores, scope.account, scope.guild, role);
+            if (!valid()) return;
+            if (result.role.name !== role.name || result.role.position !== role.position)
+                return notice("Le rôle a changé. Rouvre la liste des rôles.");
+            present(scope, live => [
+                { type: "text", text: result.names.join("\n") || "Aucun membre trouvé dans le cache." },
+                { type: "text", text: result.more ? "20 premiers membres trouvés dans le cache."
+                    : result.bounded ? "Recherche limitée aux premières fiches en cache." : "Membres disponibles sur cet appareil." },
+                { type: "buttons", buttons: [{ label: "Retour au rôle", onPress() { if (live()) detail(scope, roles, index, role); } }] }
+            ], role.name);
+        } catch { if (valid()) notice("Impossible de vérifier les membres du rôle en cache."); }
+    }
+
     function detail(scope: Scope, roles: Role[], index: number, role: Role, previewIcon = false) {
         present(scope, valid => {
             const sections: Section[] = [{ type: "text", text: role.name }];
             const buttons: Button[] = [];
+            if (host.stores?.sql && role.id !== scope.guild) {
+                let loading = false;
+                buttons.push({ label: "Voir les membres en cache", onPress() {
+                    if (loading || !valid()) return;
+                    loading = true;
+                    void showMembers(scope, roles, index, role, valid).finally(() => { loading = false; });
+                } });
+            }
             const { color, icon } = role;
             if (color) buttons.push({
                 label: "Copier " + color,
