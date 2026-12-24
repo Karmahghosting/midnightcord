@@ -7,7 +7,7 @@
 import { resolveSunbirdCommandAccount, sunbirdAccountLocation } from "./command-account.mts";
 
 type Button = { label: string; onPress(): void; };
-type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
+type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; };
 type Page = { revoke(): void; };
 type Screen = { page?: Page; };
 type Invite = { code: string; expiresAt: number | null; uses: number; maxUses: number; };
@@ -28,6 +28,7 @@ interface Host {
     };
     ui: {
         currentPlace?(): { currentUserId?: string | null; };
+        addServerListButton?(button: Button): () => void;
         supportsRevocablePageOnClose?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         copy?(text: string): void;
@@ -87,8 +88,17 @@ function readInvites(text: string, accountId: string, now: number) {
     return [...invites.values()];
 }
 
-function describe({ expiresAt, uses, maxUses }: Invite) {
-    const date = expiresAt === null ? "Sans expiration" : "Expire le " + new Date(expiresAt).toISOString().slice(0, 16).replace("T", " à ") + " UTC";
+function remaining(ms: number) {
+    if (ms < 60_000) return "moins d’une minute";
+    if (ms < 3_600_000) return Math.floor(ms / 60_000) + " min";
+    if (ms < 86_400_000) return Math.floor(ms / 3_600_000) + " h";
+    const days = Math.floor(ms / 86_400_000);
+    return days + (days === 1 ? " jour" : " jours");
+}
+
+function describe({ expiresAt, uses, maxUses }: Invite, time: number) {
+    const date = expiresAt === null ? "Sans expiration"
+        : "Expire dans " + remaining(expiresAt - time) + " (" + new Date(expiresAt).toISOString().slice(0, 16).replace("T", " à ") + " UTC)";
     const usage = maxUses > 0 ? `${uses}/${maxUses} utilisations`
         : `${uses} utilisation${uses === 1 ? "" : "s"} · sans limite`;
     return date + " · " + usage;
@@ -110,9 +120,10 @@ export function registerFriendCodes(host: Host, defaults: { enabled?: boolean; }
     let active = true;
     let switchedAccount: string | null | undefined;
     let view: View | undefined;
+    let removeShortcut: (() => void) | undefined;
 
     const settings = host.settings.define({
-        friendCodesEnabled: { type: "switch", title: "Afficher mes codes d’ami", default: defaults.enabled === true, onChange: close },
+        friendCodesEnabled: { type: "switch", title: "Afficher mes codes d’ami", default: defaults.enabled === true, onChange: reset },
         friendCodesOpen: { type: "button", title, onPress: browse }
     });
 
@@ -143,6 +154,20 @@ export function registerFriendCodes(host: Host, defaults: { enabled?: boolean; }
         unmount(previous);
     }
 
+    function reset() {
+        close();
+        const previous = removeShortcut;
+        removeShortcut = undefined;
+        try { previous?.(); } catch { }
+        if (!active || settings.friendCodesEnabled !== true || !ui.addServerListButton) return;
+        try {
+            const mounted = ui.addServerListButton({
+                label: title, onPress() { if (removeShortcut === mounted) browse(); }
+            });
+            removeShortcut = mounted;
+        } catch { /* Older hosts can still open the panel from settings and Backpack. */ }
+    }
+
     function notice(message: string) { try { ui.toast?.(message); } catch { } }
 
     function mount(panel: View, sections: (screen: Screen) => Section[]) {
@@ -169,12 +194,14 @@ export function registerFriendCodes(host: Host, defaults: { enabled?: boolean; }
     }
 
     function showInvites(panel: View, start: number) {
+        const time = now();
+        panel.invites = panel.invites.filter(invite => invite.expiresAt === null || invite.expiresAt > time);
         const offset = Math.max(0, Math.min(start, Math.floor((panel.invites.length - 1) / pageSize) * pageSize));
         mount(panel, screen => {
             const sections: Section[] = [];
             if (!panel.invites.length) sections.push({ type: "text", text: "Aucun code d’ami actif disponible." });
             for (const [index, invite] of panel.invites.slice(offset, offset + pageSize).entries()) {
-                sections.push({ type: "text", title: invite.code, text: describe(invite) });
+                sections.push({ type: "text", title: invite.code, text: describe(invite, time) });
                 sections.push({ type: "buttons", buttons: [{ label: "Copier le lien", onPress() {
                     if (current(panel, screen)) {
                         const selected = panel.invites[offset + index];
@@ -188,7 +215,13 @@ export function registerFriendCodes(host: Host, defaults: { enabled?: boolean; }
             }
             if (offset > 0) buttons.push({ label: "Page précédente", onPress() { turn(offset - pageSize); } });
             if (offset + pageSize < panel.invites.length) buttons.push({ label: "Page suivante", onPress() { turn(offset + pageSize); } });
-            if (buttons.length) sections.push({ type: "buttons", buttons });
+            buttons.push({ label: "Actualiser", onPress() { void refresh(panel, screen, offset); } });
+            const count = panel.invites.length;
+            const pages = Math.ceil(count / pageSize);
+            sections.push({ type: "buttons",
+                title: (count === 1 ? "1 code actif" : count + " codes actifs")
+                    + (pages > 1 ? ` · Page ${offset / pageSize + 1}/${pages}` : ""),
+                buttons });
             const actions: Button[] = [];
             if (create) actions.push({ label: "Créer un code", onPress() { void change(panel, screen, "create"); } });
             if (revokeAll && panel.invites.length) actions.push({ label: "Révoquer tous les codes", onPress() {
@@ -256,7 +289,7 @@ export function registerFriendCodes(host: Host, defaults: { enabled?: boolean; }
         panel.busy = true;
         const failed = (message: string) => {
             if (!current(panel, screen)) return;
-            if (code === undefined) showText(panel, message);
+            if (code === undefined && !panel.invites.length) showText(panel, message);
             else notice(message);
         };
         try {
@@ -290,8 +323,9 @@ export function registerFriendCodes(host: Host, defaults: { enabled?: boolean; }
         if (screen) void refresh(panel, screen, 0);
     }
 
-    host.onAccountSwitch(accountId => { switchedAccount = accountId; close(); });
-    host.onUnload(() => { active = false; close(); });
+    host.onAccountSwitch(accountId => { switchedAccount = accountId; reset(); });
+    host.onUnload(() => { active = false; reset(); });
+    reset();
     return {
         title: "FriendCodes",
         description: create && revokeAll ? "Crée, copie et révoque tes invitations d’ami Discord." : "Consulte et copie les invitations d’ami de ton compte Discord.",

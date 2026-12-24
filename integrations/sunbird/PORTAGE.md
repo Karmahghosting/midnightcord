@@ -5,12 +5,12 @@ Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midn
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Midnightcord | 69 | 14 | 55 | 138 |
-| Hérités | 102 | 54 | 122 | 278 |
-| Total | 171 | 68 | 177 | 416 |
+| Hérités | 102 | 53 | 123 | 278 |
+| Total | 171 | 67 | 178 | 416 |
 
 La jauge de [midnightcord.fr](https://midnightcord.fr/) mesure la part des plugins dont au moins une fonction a été portée. Elle additionne les colonnes « Partiels identifiés » et « À vérifier » et divise le résultat par le total. Pour chaque nouveau portage, déplacer le plugin dans sa ligne d’origine et actualiser la ligne Total au même commit. Le site relit ce tableau automatiquement.
 
-Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 177 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
+Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 178 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
 
 Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cfa6391270ecad36af3d3023c07d3eed67bad42) contient 81 composants WASM. Chacun a réussi un cycle d’activation, de désactivation et de réactivation dans le simulateur Windows de Sunbird. Plusieurs plugins utilisent le même composant. Le nombre de composants ne sert donc pas au calcul de la jauge.
 
@@ -20,6 +20,7 @@ Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnem
 
 - **[SilentMessageToggle](silent-message-toggle.mts)** — Le bouton se réinitialise dès qu’un changement de salon est détecté, même sans envoi. Trois modes de persistance et désactivation automatique testés. Sunbird lit le salon toutes les 150 ms pendant l’armement local. Un aller-retour plus rapide peut lui échapper.
 - **[CleanChannelName](clean-channel-name.mts)** — Noms simplifiés dans la liste native compatible, les favoris, les onglets et la recherche vocale. Après un renommage, attend la concordance du cache. Le nom stocké et le formulaire d’édition restent intacts.
+- **[FriendCodes](friend-codes.mts)** — Création, copie et révocation confirmée, liste paginée et actualisable avec durée restante et échéance UTC. Le raccourci se trouve sous Accueil, l’onglet Ajouter un ami restant inaccessible à Sunbird.
 
 ## Dernières intégrations
 
@@ -300,7 +301,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 
 ## Autres portages partiels
 
-Les quatre tableaux précédents détaillent 37 portages partiels. Les 31 autres figurent ci-dessous.
+Les quatre tableaux précédents détaillent 37 portages partiels. Les 30 autres figurent ci-dessous.
 
 - **BetterFolders** ([`70aa7011`](https://github.com/Karmahghosting/midnightcord/commit/70aa7011094c877c4835a16fc65dbfd8430b6014)) — Animation locale facultative de la colonne. Le placement des icônes de dossier reste à porter.
 - **BetterRoleContext** ([`14fed49`](https://github.com/Karmahghosting/midnightcord/commit/14fed49ab73e521c3a4ae5e7df2bf4166e8a20be)) — La fiche de rôle liste jusqu’à vingt membres vérifiés en cache. Pas d’ouverture depuis une pastille de rôle.
@@ -311,7 +312,6 @@ Les quatre tableaux précédents détaillent 37 portages partiels. Les 31 autres
 - **ExpressionCloner** ([`a5d460a`](https://github.com/Karmahghosting/midnightcord/commit/a5d460aacac043886a1d2f3058cbb5874ccd2b55)) — Sélecteur d’émojis et de stickers depuis un serveur source avec recherche et confirmation vers le serveur courant. Le sélecteur natif ne fournit pas cette action.
 - **FastPing** ([`20e5e15`](https://github.com/Karmahghosting/midnightcord/commit/20e5e156156fc39f1e6bed62eeea03ff6b553482)) — Panneau ancré au bouton du composeur, validation de l’identifiant puis insertion unique dans le brouillon. Pas de double-clic dans le champ principal.
 - **FavoriteEmojiFirst** ([`dccc061`](https://github.com/Karmahghosting/midnightcord/commit/dccc0615960888027167a0329bbd36c5bbd18de4)) — Alias Unicode et personnalisés en autocomplétion, renommage par identifiant et suppression groupée avec confirmation. Le tri du sélecteur Discord reste indisponible.
-- **FriendCodes** ([`a480e588`](https://github.com/Karmahghosting/midnightcord/commit/a480e588772812424be990eb30ab47ca0f762c13)) — Créer et copier les liens ou les révoquer tous après confirmation et relecture pour le compte actif.
 - **FriendshipRanks** ([`56454a5`](https://github.com/Karmahghosting/midnightcord/commit/56454a533b1c148dc2844cb8fa1ddeac2007c4af)) — Rang et date depuis le menu de l’auteur du message. Section de profil sur les hôtes qui la dessinent. Le client Windows transforme l’onglet en action du menu.
 - **GifTeams** ([`d3278fd`](https://github.com/Karmahghosting/midnightcord/commit/d3278fd9a8f7b001e0504f946a90660181331eca)) — Au retour d’un ajout manuel confirmé, la page des GIF reçus relit les favoris du compte actif avant d’afficher les étoiles. Le rafraîchissement du sélecteur Discord et la persistance réelle restent à vérifier.
 - **GlobalBadges** ([`f65fda5`](https://github.com/Karmahghosting/midnightcord/commit/f65fda55044a1c54e9858611a55a9df74599fdac)) — Consultation depuis le menu de l’auteur. Les sections de profil compatibles réutilisent l’annuaire après chargement explicite. Pas d’intégration directe à la fiche Windows.

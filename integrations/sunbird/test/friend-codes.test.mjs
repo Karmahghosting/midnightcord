@@ -17,8 +17,8 @@ function invite(code = sampleCode, fields = {}) {
     return { type: 2, code, expires_at: expiry, uses: 1, max_uses: 5, inviter: { id: account }, ...fields };
 }
 
-function fixture({ enabled = true, routeAllowed = true, hasScopedRead = true, writes = {} } = {}) {
-    const calls = [], pages = [], copies = [], notices = [];
+function fixture({ enabled = true, routeAllowed = true, hasScopedRead = true, writes = {}, shortcuts = false } = {}) {
+    const calls = [], pages = [], copies = [], notices = [], home = [];
     const placeAccount = account;
     let activeAccount = account;
     let now = Date.parse("2026-12-16T17:14:00Z");
@@ -41,6 +41,11 @@ function fixture({ enabled = true, routeAllowed = true, hasScopedRead = true, wr
             } })
         },
         ui: {
+            ...(shortcuts && { addServerListButton(button) {
+                if (shortcuts === "unsupported") throw new Error("unsupported");
+                home.push(button);
+                return () => home.splice(home.indexOf(button), 1);
+            } }),
             currentPlace: () => ({ currentUserId: placeAccount, channelId: null }),
             supportsRevocablePageOnClose: true,
             openRevocablePage(options) {
@@ -59,7 +64,7 @@ function fixture({ enabled = true, routeAllowed = true, hasScopedRead = true, wr
         onUnload(fn) { onUnload = fn; }
     }, { enabled }, () => now);
     return {
-        module, schema, calls, pages, copies, notices,
+        module, schema, calls, pages, copies, notices, home,
         open() { schema.friendCodesOpen.onPress(); },
         setEnabled(value) { values.friendCodesEnabled = value; schema.friendCodesEnabled.onChange(); },
         advance(ms) { now += ms; },
@@ -98,6 +103,38 @@ test("registers an opt-in settings button and Backpack action only with the chan
     assert.deepEqual(f.copies, []);
 });
 
+test("the Home shortcut follows opt-in and account changes, and only reads on a current press", async () => {
+    const f = fixture({ shortcuts: true, enabled: false });
+    assert.equal(f.home.length, 0);
+    f.setEnabled(true);
+    const first = f.home[0];
+    assert.equal(first.label, "Mes codes d’ami");
+    f.switchTo(otherAccount);
+    first.onPress();
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.home.length, 1);
+    const second = f.home[0];
+    second.onPress();
+    assert.deepEqual(f.calls[0].args, [otherAccount, route]);
+    f.setEnabled(false);
+    await f.answer(() => assert.fail("disabled"));
+    assert.equal(f.home.length, 0);
+    f.setEnabled(true);
+    second.onPress();
+    const last = f.home[0];
+    f.unload();
+    last.onPress();
+    assert.equal(f.home.length, 0);
+    assert.equal(f.calls.length, 1);
+});
+
+test("unavailable Home button leaves settings and Backpack access intact", () => {
+    const f = fixture({ shortcuts: "unsupported" });
+    assert.equal(f.home.length, 0);
+    f.module.buttons[0].onPress();
+    assert.deepEqual(f.calls[0].args, [account, route]);
+});
+
 test("displays only valid own friend invites, expiry and uses", async () => {
     const f = fixture();
     f.open();
@@ -112,9 +149,10 @@ test("displays only valid own friend invites, expiry and uses", async () => {
     ]);
     assert.equal(f.pages[0].revoked, true);
     assert.deepEqual(f.pages[1].sections.filter(section => section.type === "text"), [
-        { type: "text", title: sampleCode, text: "Expire le 2026-12-17 à 17:14 UTC · 1/5 utilisations" },
+        { type: "text", title: sampleCode, text: "Expire dans 1 jour (2026-12-17 à 17:14 UTC) · 1/5 utilisations" },
         { type: "text", title: "no-expiry", text: "Sans expiration · 2 utilisations · sans limite" }
     ]);
+    assert.equal(f.pages[1].sections.at(-1).title, "2 codes actifs");
     assert.doesNotMatch(JSON.stringify(f.pages), /response-private-fixture|223456789012345678/);
     assert.deepEqual(f.copies, []);
 });
@@ -147,7 +185,8 @@ test("expiry, revocation or exhaustion on a fresh read prevents copying", async 
         await f.answer(reason === "revoked" ? [] : [invite(sampleCode, reason === "exhausted" ? { uses: 5 } : {})]);
         assert.deepEqual(f.copies, []);
         assert.deepEqual(f.notices, ["Ce code d’ami n’est plus actif."]);
-        assert.deepEqual(f.pages.at(-1).sections, [{ type: "text", text: "Aucun code d’ami actif disponible." }]);
+        assert.deepEqual(f.pages.at(-1).sections[0], { type: "text", text: "Aucun code d’ami actif disponible." });
+        assert.equal(f.pages.at(-1).sections.at(-1).title, "0 codes actifs");
     });
 });
 
@@ -181,7 +220,9 @@ test("pages through a bounded list locally and ignores the replaced page's close
     f.open();
     await f.answer(Array.from({ length: 7 }, (_, index) => invite("invite-" + (index + 1))));
     const first = f.pages.at(-1);
+    assert.equal(first.sections.at(-1).title, "7 codes actifs · Page 1/2");
     f.button("Page suivante").onPress();
+    assert.equal(f.pages.at(-1).sections.at(-1).title, "7 codes actifs · Page 2/2");
     first.onClose();
     assert.equal(f.pages.at(-1).revoked, false);
     assert.deepEqual(f.pages.at(-1).sections.filter(section => section.type === "text").map(section => section.title),
@@ -192,6 +233,28 @@ test("pages through a bounded list locally and ignores the replaced page's close
     f.button("Page précédente").onPress();
     assert.equal(f.pages.at(-1).sections[0].title, "invite-1");
     assert.equal(f.calls.length, 1);
+});
+
+test("refresh recalculates remaining time, drops inactive codes and clamps the current page without copying", async () => {
+    const f = fixture();
+    f.open();
+    await f.answer(Array.from({ length: 6 }, (_, index) => invite("invite-" + (index + 1))));
+    f.button("Page suivante").onPress();
+    const refresh = f.button("Actualiser");
+    f.advance(86_400_000 - 59_000);
+    refresh.onPress();
+    refresh.onPress();
+    assert.equal(f.calls.length, 2);
+    await f.answer([invite(), invite("spent", { uses: 5 })]);
+    assert.match(f.pages.at(-1).sections[0].text, /Expire dans moins d’une minute/u);
+    assert.equal(f.pages.at(-1).sections.at(-1).title, "1 code actif");
+    refresh.onPress();
+    assert.equal(f.calls.length, 2);
+    f.advance(60_000);
+    f.button("Actualiser").onPress();
+    await f.answer([invite()]);
+    assert.equal(f.pages.at(-1).sections.at(-1).title, "0 codes actifs");
+    assert.deepEqual(f.copies, []);
 });
 
 test("bounds parsing and page output, and keeps service errors out of the interface", async t => {
