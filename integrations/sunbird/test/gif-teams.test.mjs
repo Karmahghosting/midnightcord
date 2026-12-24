@@ -2769,6 +2769,58 @@ test("a missing shared GIF leaves the preview open without navigation or changes
 });
 
 
+test("a live team import verifies the native favorites on opening each collection, even after a local removal", async t => {
+    let rows = [gif];
+    const reads = [];
+    const f = receivedFavoriteFixture({ readFavorites: async id => { reads.push(id); return rows; } });
+    t.after(f.unload);
+    await f.run("midnightcord-teams-cloud", {});
+    await f.flush();
+    await f.press(name);
+    await f.press("GIF reçus");
+    assert.deepEqual(reads, []);
+    await f.press("Ajouter automatiquement aux favoris Discord");
+    await f.flush();
+    const writes = f.writes.length;
+    const before = reads.length;
+    await f.press("Roxas · 1");
+    assert.equal(reads.length, before + 1);
+    assert.equal(reads.at(-1), account);
+    assert.ok(f.button("Lune · Roxas · ★ Favori Discord"));
+    await f.press("Retour");
+    rows = [];
+    await f.press("Roxas · 1");
+    assert.ok(f.button("Lune · Roxas"));
+    assert.ok(f.pages.at(-1).spec.sections.some(section => section.text?.endsWith("0/1")));
+    assert.equal(f.writes.length, writes);
+    await f.press("Retour");
+    await f.press("Arrêter l’ajout automatique aux favoris Discord");
+    const stopped = reads.length;
+    await f.press("Roxas · 1");
+    assert.equal(reads.length, stopped);
+    assert.ok(f.button("Comparer à mes favoris Discord"));
+});
+
+test("an automatic write alone never paints stars when the native favorites reader fails", async t => {
+    let failed = false;
+    const f = receivedFavoriteFixture({ readFavorites: async () => {
+        if (failed) throw new Error("picker unavailable");
+        return [];
+    } });
+    t.after(f.unload);
+    await f.run("midnightcord-teams-cloud", {});
+    await f.flush();
+    await f.press(name);
+    await f.press("GIF reçus");
+    await f.press("Ajouter automatiquement aux favoris Discord");
+    await f.flush();
+    assert.ok(f.writes.some(([owner, item]) => owner === account && item.url === gif.url));
+    failed = true;
+    await f.press("Roxas · 1");
+    assert.ok(f.button("Lune · Roxas"));
+    assert.ok(f.button("Comparer à mes favoris Discord"));
+});
+
 test("a read-only SDK compares a received collection against exact native favorites without sending them", async () => {
     const reads = [];
     let rows = [gif, { ...gif, url: gif.url + "-elsewhere" }];

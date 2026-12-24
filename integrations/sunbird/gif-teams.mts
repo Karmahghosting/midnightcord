@@ -2434,9 +2434,13 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
         void open(async resultView => {
             const result = await client.getSharedGifs(teamId, { offset, limit, memberId });
-            if (compareOnReturn) {
+            // Only a live, consented import for this team can opt a fresh page
+            // into a local comparison. A stored choice may no longer be valid.
+            const autoCompare = nativeImport?.isEnabled(teamId) === true && nativeImportAccount(linked) === accountId;
+            if (compareOnReturn || autoCompare) {
                 // Acknowledgement alone does not prove that the GIF is still in the picker.
-                const valid = () => active && view === resultView && writeBound() && currentAccount() === accountId;
+                const valid = () => active && view === resultView && writeBound() && currentAccount() === accountId
+                    && (compareOnReturn || nativeImport?.isEnabled(teamId) === true);
                 try { await compareReceived(result, valid); } catch { /* The page remains usable without native matches. */ }
             }
             return render(result, query, resultView);
