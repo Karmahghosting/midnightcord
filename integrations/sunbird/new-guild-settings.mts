@@ -12,6 +12,8 @@ type Switch = { type: "switch"; title: string; default: boolean; onChange(): voi
 type Level = "all" | "mentions" | "none";
 type LevelSetting = { type: "select"; title: string; default: string; options: { label: string; value: string; }[]; onChange(): void; };
 type ReadResponse = { ok: boolean; text(): string; };
+type GuildMenu = { target: string; id: string; guildId?: string; currentUserId: string | null; };
+type Join = { account: string; guild: string; joined: number; canReapply: boolean; };
 type Preferences = {
     muted: boolean;
     suppressEveryone: boolean;
@@ -32,6 +34,12 @@ interface Host {
             Promise<"applied" | "refused" | "unconfirmed">;
     };
     gateway?: { guildCreate?: unknown; };
+    ui?: {
+        addMenuAction?(options: {
+            target: "guild"; label: string; visible(context: GuildMenu): boolean; onPress(context: GuildMenu): void;
+        }): () => void;
+        toast?(message: string): void;
+    };
     on?(signal: unknown, handler: (event: unknown) => void): void;
     onAccountSwitch?(handler: (account: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
@@ -90,7 +98,9 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
     const foreground = discord.foregroundUser.bind(discord);
     const read = discord.getForForeground.bind(discord);
     const apply = discord.applyNewGuildNotificationsForForeground.bind(discord);
-    const recentlyChecked = new Map<string, number>();
+    const recent = new Map<string, Join>();
+    let offered: Join | undefined;
+    let removeAction: (() => void) | undefined;
     let active = true;
     let selected: string | undefined;
     let expectedAccount: string | null | undefined;
@@ -105,14 +115,21 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
         } catch { }
     }
 
-    function reset() {
+    function reset(keepJoins = false) {
         generation++;
         epoch = now();
-        recentlyChecked.clear();
+        offered = undefined;
+        const previous = selected;
         selected = active ? (expectedAccount === undefined ? currentAccount() : expectedAccount ?? undefined) : undefined;
+        if (!keepJoins || previous !== selected) recent.clear();
     }
 
-    const toggle = (title: string, value: boolean): Switch => ({ type: "switch", title, default: value, onChange: reset });
+    function onChange() {
+        // Keep recent memberships available for a fresh menu after editing a preference.
+        reset(settings.newGuildSettingsEnabled === true);
+    }
+
+    const toggle = (title: string, value: boolean): Switch => ({ type: "switch", title, default: value, onChange });
     const settings = host.settings.define({
         newGuildSettingsEnabled: toggle("Appliquer mes notifications aux nouveaux serveurs", defaults.enabled === true),
         newGuildSettingsMute: toggle("Mettre le serveur en sourdine", defaults.guild !== false),
@@ -123,38 +140,57 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
         newGuildSettingsMessages: {
             type: "select", title: "Notifications de messages", options: levelOptions,
             default: Object.hasOwn(levels, String(defaults.messages)) ? String(defaults.messages) : "3",
-            onChange: reset
+            onChange
         }
     });
 
-    async function applyOnJoin(event: unknown) {
+    function applyOnJoin(event: unknown) {
         const account = currentAccount();
         if (selected === undefined && expectedAccount === undefined) selected = account;
         if (!active || settings.newGuildSettingsEnabled !== true || !account || account !== selected || pending >= maxPending) return;
         const candidate = joinCandidate(event, account);
         const observed = now();
         if (!candidate || candidate.joined < epoch || candidate.joined > observed || observed - candidate.joined > recentJoinMs) return;
-        const { guild, joined } = candidate;
-        const key = guild + ":" + joined;
-        for (const [id, at] of recentlyChecked) {
-            if (observed - at > recentJoinMs) recentlyChecked.delete(id);
+        for (const [id, join] of recent) {
+            if (observed - join.joined > recentJoinMs) recent.delete(id);
         }
-        if (recentlyChecked.has(key) || recentlyChecked.size >= maxTracked) return;
-        recentlyChecked.set(key, observed);
+        const previous = recent.get(candidate.guild);
+        if (previous ? previous.joined >= candidate.joined : recent.size >= maxTracked) return;
+        const join: Join = { ...candidate, account, canReapply: false };
+        recent.set(join.guild, join);
+        void applyPreferences(join, false);
+    }
+
+    function current(join: Join) {
+        const elapsed = now() - join.joined;
+        return active && settings.newGuildSettingsEnabled === true && recent.get(join.guild) === join
+            && selected === join.account && currentAccount() === join.account && elapsed >= 0 && elapsed <= recentJoinMs;
+    }
+
+    async function applyPreferences(join: Join, manual: boolean) {
+        if (pending >= maxPending || !current(join)) return;
+        const { account, guild, joined } = join;
         const expected = generation;
-        const stillCurrent = () => {
-            const elapsed = now() - joined;
-            return active && settings.newGuildSettingsEnabled === true && expected === generation
-                && currentAccount() === account && elapsed >= 0 && elapsed <= recentJoinMs;
+        const stillCurrent = () => expected === generation && current(join);
+        const notice = (message: string) => {
+            if (manual && stillCurrent()) {
+                try { host.ui?.toast?.(message); } catch { }
+            }
         };
+        const unavailable = "Impossible de vérifier ton adhésion récente à ce serveur.";
+        const uncertain = "Discord n’a pas confirmé la modification. Vérifie les notifications du serveur.";
+        let submitted = false;
+        join.canReapply = false;
         pending++;
         try {
             const member = await read(account, "/users/@me/guilds/" + guild + "/member");
             if (!stillCurrent()) return;
             const proof = ownJoinedAt(member, account, guild, joined);
-            if (!proof || !stillCurrent()) return;
+            if (!proof || !stillCurrent()) return notice(unavailable);
             const level = settings.newGuildSettingsMessages;
-            await apply(account, guild, proof, {
+            // A thrown or unconfirmed write may already have reached Discord. Do not offer a replay.
+            submitted = true;
+            const result = await apply(account, guild, proof, {
                 muted: settings.newGuildSettingsMute,
                 suppressEveryone: settings.newGuildSettingsEveryone,
                 suppressRoles: settings.newGuildSettingsRoles,
@@ -162,17 +198,49 @@ export function registerNewGuildSettings(host: Host, defaults: Defaults = {}, no
                 muteScheduledEvents: settings.newGuildSettingsEvents,
                 ...(Object.hasOwn(levels, level) && { messageNotifications: levels[level] })
             });
-        } catch { }
-        finally { pending--; }
+            join.canReapply = result === "applied" || result === "refused";
+            notice(!join.canReapply ? uncertain : result === "applied"
+                ? "Préférences de notification appliquées au serveur." : "Discord a refusé la modification des notifications.");
+        } catch {
+            notice(submitted ? uncertain : unavailable);
+        } finally {
+            pending--;
+        }
+    }
+
+    function menuJoin(context: GuildMenu) {
+        if (context.target !== "guild" || !isSnowflake(context.id) || pending >= maxPending
+            || (context.guildId != null && context.guildId !== context.id)) return;
+        const join = recent.get(context.id);
+        if (join?.canReapply && context.currentUserId === join.account && current(join)) return join;
     }
 
     reset();
+    try {
+        removeAction = host.ui?.addMenuAction?.({
+            target: "guild", label: "Appliquer mes préférences de notification",
+            visible(context) {
+                offered = menuJoin(context);
+                return offered !== undefined;
+            },
+            onPress(context) {
+                const join = offered;
+                offered = undefined;
+                if (join && join === menuJoin(context)) void applyPreferences(join, true);
+            }
+        });
+    } catch { }
     host.onAccountSwitch(account => { expectedAccount = account; reset(); });
-    host.onUnload(() => { active = false; reset(); });
-    host.on(gateway.guildCreate, event => { void applyOnJoin(event); });
+    host.onUnload(() => {
+        active = false;
+        reset();
+        try { removeAction?.(); } catch { }
+    });
+    host.on(gateway.guildCreate, applyOnJoin);
     return {
         title: "Notifications des nouveaux serveurs",
-        description: "Applique tes préférences de notification quand tu rejoins un serveur.",
+        description: "Applique tes préférences de notification quand tu rejoins un serveur."
+            + (removeAction ? " Tu peux les réappliquer depuis son menu pendant deux minutes." : ""),
         enabledSetting: "newGuildSettingsEnabled" as const
     };
 }
