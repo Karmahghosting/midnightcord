@@ -476,6 +476,7 @@ export const portableSettingFields = [
         validateNumber: value => Number.isInteger(value) && value >= 0 && value <= 2, nativeNumericSelect: true },
     { plugin: "MessageNotifier", option: "users", key: "messageNotifierUsers", validateText: isPortableMessageNotifierUsers },
     { plugin: "OnePingPerDM", option: "channelToAffect", key: "onePingPerDmMode", choices: portableChoices.OnePingPerDM.channelToAffect },
+    { plugin: "FixImagesQuality", option: "originalImagesInChat", key: "fixImagesQualityChat" },
     { plugin: "SilentMessageToggle", option: "persistState", key: "silentMessagePersistence", choices: portableChoices.SilentMessageToggle.persistState },
     { plugin: "SilentMessageToggle", option: "autoDisable", key: "silentMessageAutoDisable" },
     { plugin: "OnePingPerDM", option: "allowMentions", key: "onePingPerDmMentions" },

@@ -26,7 +26,7 @@ export interface ImagePageHost {
         foregroundUser?(): string | null;
         getForForeground?(account: string, path: string): Promise<DiscordImageReply>;
     };
-    gateway?: { messageUpdate?: unknown; messageDelete?: unknown; messageDeleteBulk?: unknown; };
+    gateway?: { messageCreate?: unknown; messageUpdate?: unknown; messageDelete?: unknown; messageDeleteBulk?: unknown; };
     on?(signal: unknown, handler: (event: Change) => void): void;
     onAccountSwitch?(handler: (account: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
@@ -47,7 +47,7 @@ type Options = {
     label: string;
     minimum: number;
     pickOne: boolean;
-    activate(reset: () => void): () => boolean;
+    activate(reset: () => void, here: (scope: Scope) => boolean): () => boolean;
     sections(images: DiscordImageCandidate[], index: number, move: (next: number) => void): ImageSection[];
 };
 
@@ -102,7 +102,7 @@ export function registerVerifiedImagePages(host: ImagePageHost, options: Options
     let expected: string | null | undefined;
     let offered: Selection | undefined;
     let view: View | undefined;
-    const enabled = options.activate(reset);
+    const enabled = options.activate(reset, here);
 
     function close() {
         const previous = view;
@@ -203,27 +203,77 @@ export function registerVerifiedImagePages(host: ImagePageHost, options: Options
 }
 
 interface Host extends ImagePageHost {
+    hook?(signal: unknown, handler: { before(event: unknown): unknown; }): void;
     settings: { define(schema: {
         fixImagesQualityEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
-    }): { readonly fixImagesQualityEnabled: boolean; }; };
+        fixImagesQualityChat?: { type: "switch"; title: string; default: boolean; onChange(): void; };
+    }): { readonly fixImagesQualityEnabled: boolean; readonly fixImagesQualityChat?: boolean; }; };
 }
 
-export function registerFixImagesQuality(host: Host, defaults: { enabled?: boolean; } = {}) {
+// Reuse a source URL already present in the event, never synthesize an address
+// or promote a thumbnail from another file. Keep the 2.4 MP budget across all
+// images in the message so a gallery cannot trigger a burst of large decodes.
+function originalInChat(scope: Scope, row: Record<string, unknown>) {
+    const images = attached(scope, row);
+    if (!images.length || images.reduce((sum, image) => sum + image.width * image.height, 0) > 2_400_000
+        || images.reduce((sum, image) => sum + image.size, 0) > 4 * 1024 * 1024) return;
+    const files = row.attachments as Attachment[];
+    let changed = false;
+    const attachments = files.map(file => {
+        const image = images.find(image => image.id === file.id);
+        if (!image || image.mime === "image/gif" || file.url !== image.url || !file.proxy_url
+            || file.proxy_url === file.url || originalUrl(file.proxy_url, scope.channel, file) !== file.url) return file;
+        changed = true;
+        return { ...file, proxy_url: file.url };
+    });
+    if (changed) return { ...row, attachments };
+}
+
+export function registerFixImagesQuality(host: Host, defaults: { enabled?: boolean; originalImagesInChat?: boolean; } = {}) {
+    let refresh: (() => void) | undefined;
     const installed = registerVerifiedImagePages(host, {
         label: "Afficher l’image source dans Discord", minimum: 1, pickOne: true,
-        activate(reset) {
+        activate(reset, here) {
+            const signal = host.gateway?.messageCreate;
+            const hook = host.hook?.bind(host);
+            let registered = false;
+            function changed() { reset(); refresh?.(); }
             const settings = host.settings.define({
                 fixImagesQualityEnabled: {
                     type: "switch", title: "Afficher les images sources dans la visionneuse",
-                    default: defaults.enabled === true, onChange: reset
-                }
+                    default: defaults.enabled === true, onChange: changed
+                },
+                ...(hook && signal != null && { fixImagesQualityChat: {
+                    type: "switch" as const, title: "Charger la source des nouveaux PNG et JPEG du salon actif (2,4 Mpx et 4 Mio maximum)",
+                    default: defaults.originalImagesInChat === true, onChange: changed
+                } })
             });
+            refresh = () => {
+                if (!hook || signal == null || registered || !settings.fixImagesQualityEnabled || !settings.fixImagesQualityChat) return;
+                try {
+                    hook(signal, { before(event) {
+                        if (!settings.fixImagesQualityEnabled || !settings.fixImagesQualityChat) return;
+                        const row = object(event);
+                        if (!row || !Array.isArray(row.attachments) || !row.attachments.length || row.attachments.length > 25) return;
+                        const { id: message, channel_id: channel, guild_id: guild = null } = row;
+                        const author = object(row.author)?.id;
+                        if (!isSnowflake(message) || !isSnowflake(channel) || !isSnowflake(author) || (guild !== null && !isSnowflake(guild))) return;
+                        const account = host.ui?.currentPlace?.().currentUserId;
+                        if (!isSnowflake(account)) return;
+                        const scope = { account, channel, guild, message, author };
+                        if (here(scope)) return originalInChat(scope, row);
+                    } });
+                    registered = true;
+                } catch { /* The source viewer still works on older runtimes. */ }
+            };
             return () => settings.fixImagesQualityEnabled === true;
         },
         sections(images, index) { return [sourceImage(images[index], 2048)]; }
     });
-    if (installed) return {
-        title: "FixImagesQuality",
+    if (!installed) return;
+    refresh?.();
+    return {
+        title: "FixImagesQuality", refresh,
         description: "Affiche une image jointe depuis sa source Discord, sans redimensionnement du fichier par le proxy."
     };
 }

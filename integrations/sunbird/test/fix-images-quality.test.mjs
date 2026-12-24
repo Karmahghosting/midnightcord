@@ -26,7 +26,7 @@ function context(files = [attachment()]) {
     };
 }
 
-function fixture({ enabled = true, without } = {}) {
+function fixture({ enabled = true, without, originalImagesInChat = false } = {}) {
     const place = { currentUserId: actor, channelId: channel, guildId: guild };
     const state = { foreground: actor, removed: false, choose: async () => 0, response: async () => context().message };
     const reads = [], notices = [], pages = [], events = {}, choices = [];
@@ -35,9 +35,11 @@ function fixture({ enabled = true, without } = {}) {
         settings: { define(spec) {
             schema = spec;
             state.fixImagesQualityEnabled = spec.fixImagesQualityEnabled.default;
+            state.fixImagesQualityChat = spec.fixImagesQualityChat?.default;
             return state;
         } },
-        gateway: { messageUpdate: "update", messageDelete: "delete", messageDeleteBulk: "bulk" },
+        gateway: { messageCreate: "create", messageUpdate: "update", messageDelete: "delete", messageDeleteBulk: "bulk" },
+        hook(signal, handler) { assert.equal(events[signal], undefined); events[signal] = handler.before; },
         on(name, action) { events[name] = action; },
         discord: {
             foregroundUser: () => state.foreground,
@@ -63,15 +65,66 @@ function fixture({ enabled = true, without } = {}) {
         onUnload(fn) { unload = fn; }
     };
     if (without) delete host.ui[without];
-    const module = registerFixImagesQuality(withMenuPlace(host), { enabled });
+    const module = registerFixImagesQuality(withMenuPlace(host), { enabled, originalImagesInChat });
     return {
         module, state, place, reads, notices, choices, pages, action, events,
         press(ctx = context()) { action.visible(ctx); action.onPress(ctx); },
         disable() { state.fixImagesQualityEnabled = false; schema.fixImagesQualityEnabled.onChange(); },
+        chat(enabled) { state.fixImagesQualityChat = enabled; schema.fixImagesQualityChat.onChange(); },
         switchTo(account) { place.currentUserId = state.foreground = account; switchAccount(account); },
         unload() { unload(); }
     };
 }
+
+function originalFile(key = id, overrides = {}) {
+    const proxy_url = attachment(key).url;
+    return attachment(key, {
+        proxy_url, url: `https://cdn.discordapp.com/attachments/${channel}/${key}/image.png?${signature}`,
+        width: 1200, height: 900, ...overrides
+    });
+}
+
+test("the chat option is independent and only reuses original URLs for small, bound images", () => {
+    const f = fixture();
+    assert.equal(f.events.create, undefined);
+    f.chat(true);
+    const input = Object.freeze(context([Object.freeze(originalFile()), Object.freeze(originalFile(next))]).message);
+    const result = f.events.create(input);
+    assert.deepEqual(result, { ...input, attachments: input.attachments.map(file => ({ ...file, proxy_url: file.url })) });
+    assert.equal(input.attachments[0].proxy_url, attachment().url);
+    assert.deepEqual(f.reads, []);
+    f.chat(false);
+    assert.equal(f.events.create(input), undefined);
+    f.chat(true);
+    f.disable();
+    assert.equal(f.events.create(input), undefined);
+});
+
+test("source previews respect image, gallery, signature and visibility limits", () => {
+    const f = fixture({ originalImagesInChat: true });
+    for (const files of [
+        [originalFile(id, { width: 3840, height: 2160 })],
+        [originalFile(id, { width: 7680, height: 4320 })],
+        [originalFile(id, { width: 1920, height: 1080 }), originalFile(next)],
+        [originalFile(id, { size: 4194305 })],
+        [originalFile(id, { is_spoiler: true })],
+        [originalFile(id, { proxy_url: attachment(next).url })],
+        [originalFile(id, { proxy_url: attachment().url.replace("a".repeat(64), "b".repeat(64)) })],
+        [originalFile(id, { url: "https://example.invalid/anything" })],
+        [originalFile(id, { content_type: "video/webm" })]
+    ]) assert.equal(f.events.create(context(files).message), undefined);
+    const input = context([originalFile()]).message;
+    assert.equal(f.events.create({ ...input, hidden: true }), undefined);
+    assert.equal(f.events.create({ ...input, deleted: true }), undefined);
+    f.place.channelId = next;
+    assert.equal(f.events.create(input), undefined);
+    f.place.channelId = channel;
+    f.state.foreground = next;
+    assert.equal(f.events.create(input), undefined);
+    f.state.foreground = actor;
+    f.unload();
+    assert.equal(f.events.create(input), undefined);
+});
 
 test("Windows message menus can omit the guild but cannot borrow a different place", async () => {
     const f = fixture();
