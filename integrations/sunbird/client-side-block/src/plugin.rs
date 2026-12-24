@@ -42,11 +42,13 @@ struct Options {
 const CREATE: u32 = 1;
 const UPDATE: u32 = 2;
 const HISTORY: u32 = 3;
+const TYPING: u32 = 4;
 
 struct Active {
     rules: Rules,
     reply: Reply,
     _events: [Subscription; 2],
+    _typing: Option<Subscription>,
     _history: [Interceptor; 4],
 }
 
@@ -73,6 +75,7 @@ fn configure(options: Options) -> Result<(), String> {
                 intercept(CREATE, Event::MessageCreate.name(), all).map_err(|e| e.name().to_owned())?,
                 intercept(UPDATE, Event::MessageUpdate.name(), all).map_err(|e| e.name().to_owned())?,
             ],
+            _typing: intercept(TYPING, Event::TypingStart.name(), all).ok(),
             _history: [Api::Messages, Api::Message, Api::Pins, Api::Search].map(|api| {
                 intercept_responses(HISTORY, &Route { method: Some(Method::Get), endpoint: api.into() })
             }),
@@ -135,7 +138,7 @@ struct MidnightcordClientSideBlock;
     enabled: false,
     grants: [rewrite, discord_write],
     settings: Options,
-    description: "Masque les messages de certaines personnes sur cet appareil sans modifier tes relations Discord.",
+    description: "Masque les messages et l’indicateur de saisie de certaines personnes sur cet appareil sans modifier tes relations Discord.",
     version: "0.1.0",
     author: "Midnightcord, port de ClientSideBlock par Samwich et KamiRu",
 )]
@@ -151,6 +154,14 @@ impl Plugin for MidnightcordClientSideBlock {
     }
 
     fn rewrite(tag: u32, payload: &Payload) -> Verdict {
+        if tag == TYPING {
+            let typist = payload.json().get("user_id").and_then(|id| id.text()).and_then(|id| id.parse::<u64>().ok());
+            return FILTER.with_borrow(|current| match (current, account()) {
+                (Some(active), Some(owner)) if typist.is_some() && active.rules.enabled_in(payload.guild())
+                    && active.rules.hidden(owner, typist) => Verdict::Drop,
+                _ => Verdict::Keep,
+            });
+        }
         let (Some(owner), Some(channel), Some(message)) = (account(), payload.channel(), payload.message())
             else { return Verdict::Keep };
         FILTER.with_borrow(|current| {
