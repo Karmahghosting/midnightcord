@@ -24,6 +24,134 @@ async function flush() {
     await new Promise(resolve => setImmediate(resolve));
 }
 
+function panelFixture({ memberList = true, enabled = true, get = () => response(guild), canRead = true, header = true } = {}) {
+    const place = { currentUserId: home, guildId: guild, channelId: "300000000000000001" };
+    const settings = {}, pages = [], headers = [], calls = [], notices = [];
+    let specs, switchAccount, unload, time = 0, foreground = home;
+    const module = registerMemberCount({
+        settings: { define(schema) {
+            specs = schema;
+            for (const [key, spec] of Object.entries(schema)) settings[key] = spec.default;
+            return settings;
+        } },
+        ui: {
+            currentPlace: () => ({ ...place }),
+            supportsRevocablePageOnClose: true,
+            addServerTooltip() { assert.fail("disabled"); },
+            ...(header && { addHeaderButton(spec) {
+                headers.push(spec);
+                return () => headers.splice(headers.indexOf(spec), 1);
+            } }),
+            openRevocablePage(spec) {
+                const page = { ...spec, closed: false };
+                pages.push(page);
+                return { revoke() { page.closed = true; page.onClose(); } };
+            },
+            toast: message => notices.push(message)
+        },
+        discord: {
+            foregroundUser: () => foreground,
+            canReadForForeground: () => canRead,
+            async getForForeground(...args) { calls.push(args); return get(); }
+        },
+        sleep: () => new Promise(() => {}),
+        onAccountSwitch(fn) { switchAccount = fn; },
+        onUnload(fn) { unload = fn; }
+    }, { enabled, memberList, toolTip: false }, () => time, true);
+    return {
+        module, specs, calls, place, pages, headers, notices, unload,
+        advance(ms) { time += ms; },
+        switch(id, notify = true) { foreground = id; if (notify) switchAccount(id); },
+        toggle(key, value) { settings[key] = value; specs[key].onChange(); },
+        refresh() { pages.at(-1).sections.at(-1).buttons[0].onPress(); }
+    };
+}
+
+test("a native header beside the member list and settings share one scoped on-demand snapshot", async () => {
+    const f = panelFixture();
+    assert.equal(f.headers.length, 1);
+    assert.equal(f.specs.memberCountMemberList.default, true);
+    assert.equal(f.specs.memberCountOpen.onPress, f.module.buttons[0].onPress);
+    assert.deepEqual(f.calls, []);
+    const header = f.headers[0];
+    header.onPress();
+    f.specs.memberCountOpen.onPress();
+    await flush();
+    assert.deepEqual(f.calls, [[home, "/guilds/" + guild + "?with_counts=true"]]);
+    assert.equal(f.pages[0].closed, true);
+    assert.equal(f.pages.at(-1).sections[0].text, "≈ 1\u202f289 membres · ≈ 187 en ligne");
+    const stale = f.pages.at(-1).sections.at(-1).buttons[0];
+    f.refresh();
+    stale.onPress();
+    await flush();
+    assert.equal(f.calls.length, 2);
+    f.toggle("memberCountMemberList", false);
+    assert.equal(f.headers.length, 0);
+    assert.equal(f.pages.at(-1).closed, true);
+    header.onPress();
+    assert.equal(f.calls.length, 2);
+    f.specs.memberCountOpen.onPress();
+    await flush();
+    assert.equal(f.calls.length, 3);
+    f.unload();
+    assert.equal(f.pages.at(-1).closed, true);
+});
+
+test("settings work without the header and honor disabled modules, DMs and access restrictions", async () => {
+    const noHeader = panelFixture({ header: false });
+    assert.equal(noHeader.specs.memberCountMemberList, undefined);
+    noHeader.specs.memberCountOpen.onPress();
+    await flush();
+    assert.equal(noHeader.calls.length, 1);
+    const disabled = panelFixture({ enabled: false });
+    disabled.specs.memberCountOpen.onPress();
+    assert.deepEqual(disabled.headers, []);
+    assert.deepEqual(disabled.calls, []);
+    const manual = panelFixture({ memberList: false, canRead: false });
+    assert.deepEqual(manual.headers, []);
+    manual.specs.memberCountOpen.onPress();
+    await flush();
+    assert.deepEqual(manual.calls, []);
+    assert.match(manual.pages.at(-1).sections[0].text, /Impossible/u);
+    const dm = panelFixture();
+    dm.place.guildId = null;
+    dm.headers[0].onPress();
+    assert.match(dm.notices[0], /salon de serveur/u);
+    assert.deepEqual(dm.calls, []);
+});
+
+test("a stale member count never reads the response body or replaces another page", async () => {
+    for (const stop of [f => f.pages[0].onClose(), f => f.switch(other, false), f => { f.switch(other); f.switch(home); },
+        f => { f.place.channelId = secondGuild; }, f => f.toggle("memberCountEnabled", false), f => f.unload()]) {
+        const gate = Promise.withResolvers();
+        let bodies = 0;
+        const f = panelFixture({ get: () => gate.promise });
+        f.headers[0].onPress();
+        stop(f);
+        gate.resolve({ status: 200, ok: true, text() { bodies++; return "{}"; } });
+        await flush();
+        assert.equal(bodies, 0);
+        assert.equal(f.pages.length, 1);
+        assert.equal(f.pages[0].closed, true);
+    }
+});
+
+test("manual refresh observes the rate-limit delay and rejects counts for another guild", async () => {
+    let count = 0;
+    const f = panelFixture({ get: () => ++count === 1 ? { status: 429, ok: false } : response(secondGuild) });
+    f.headers[0].onPress();
+    await flush();
+    assert.match(f.pages.at(-1).sections[0].text, /limite/u);
+    f.refresh();
+    await flush();
+    assert.equal(f.calls.length, 1);
+    f.advance(60_000);
+    f.refresh();
+    await flush();
+    assert.equal(f.calls.length, 2);
+    assert.match(f.pages.at(-1).sections[0].text, /Impossible/u);
+});
+
 function fixture({ defaults = {}, account = home, noAccountApi = false, noLatest = false, get } = {}) {
     const calls = [];
     const redraws = [];

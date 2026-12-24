@@ -12,6 +12,12 @@ type Tooltip = (() => void) & {
     update?(guildId?: string): void;
     isLatest?(guildId: string): boolean;
 };
+type Header = { remove?: () => void; };
+type Page = { revoke(): void; };
+type Button = { label: string; onPress(): void; };
+type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
+type Snapshot = { accountId: string; guildId: string; channelId: string; page?: Page; };
+type Response = { status: number; ok: boolean; text(): string; };
 
 interface Host extends MemberVoiceCountHost {
     settings: {
@@ -20,14 +26,24 @@ interface Host extends MemberVoiceCountHost {
             memberCountToolTip: { type: "switch"; title: string; default: boolean; onChange(): void; };
             memberCountVoiceActivity?: { type: "switch"; title: string; default: boolean; onChange(): void; };
             memberCountCurrentChannel?: { type: "switch"; title: string; default: boolean; onChange(): void; };
-        }): { readonly memberCountEnabled?: boolean; readonly memberCountToolTip: boolean; readonly memberCountVoiceActivity?: boolean; readonly memberCountCurrentChannel?: boolean; };
+            memberCountMemberList?: { type: "switch"; title: string; default: boolean; onChange(): void; };
+            memberCountOpen?: { type: "button"; title: string; onPress(): void; };
+        }): { readonly memberCountEnabled?: boolean; readonly memberCountToolTip: boolean; readonly memberCountVoiceActivity?: boolean;
+            readonly memberCountCurrentChannel?: boolean; readonly memberCountMemberList?: boolean; };
     };
     ui: Omit<MemberVoiceCountHost["ui"], "currentPlace"> & {
         addServerTooltip?(options: { render(context: { guildId: string; }): string | undefined; }): Tooltip;
+        addHeaderButton?(options: Button & { icon: string; }): () => void;
+        supportsRevocablePageOnClose?: true;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
+        toast?(message: string): void;
         currentPlace?(): { currentUserId: string | null; guildId?: string | null; channelId?: string | null; };
     };
     discord?: {
-        get?(path: string): Promise<{ status: number; ok: boolean; text(): string; }>;
+        get?(path: string): Promise<Response>;
+        foregroundUser?(): string | null;
+        getForForeground?(account: string, path: string): Promise<Response>;
+        canReadForForeground?(path: string): boolean;
     };
     sleep?(milliseconds: number): Promise<void>;
     onAccountSwitch?(handler: (accountId: string) => void): void;
@@ -42,6 +58,8 @@ const cacheTtl = 5 * 60_000;
 const rateLimitCooldown = 60_000;
 const maxCacheEntries = 128;
 const maxResponseLength = 1_048_576;
+const panelTitle = "Effectifs du serveur actif";
+const unavailable = "Impossible de vérifier les effectifs du serveur.";
 const currentMembers = verifiedReplyChannel + `, server AS (
     SELECT ${logCacheDocument} AS doc FROM guilds WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
 )
@@ -75,15 +93,19 @@ function sameHover(left: Hover | undefined, right: Hover) {
 }
 
 export function registerMemberCount(
-    host: Host, defaults: { enabled?: boolean; toolTip?: boolean; voiceActivity?: boolean; } = {}, now = Date.now, includePluginSwitch = false
+    host: Host, defaults: { enabled?: boolean; toolTip?: boolean; voiceActivity?: boolean; memberList?: boolean; } = {}, now = Date.now, includePluginSwitch = false
 ) {
     const { ui, discord } = host;
-    if (typeof ui.addServerTooltip !== "function" || typeof ui.currentPlace !== "function" || typeof discord?.get !== "function"
+    if (typeof ui.addServerTooltip !== "function" || typeof ui.currentPlace !== "function"
+        || (typeof discord?.get !== "function" && typeof discord?.getForForeground !== "function")
         || typeof host.sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
 
     const addTooltip = ui.addServerTooltip.bind(ui);
     const currentPlace = ui.currentPlace.bind(ui);
-    const get = discord.get.bind(discord);
+    const get = discord.get?.bind(discord);
+    const scopedRead = discord.getForForeground?.bind(discord);
+    const open = scopedRead && ui.supportsRevocablePageOnClose === true ? ui.openRevocablePage?.bind(ui) : undefined;
+    const addHeader = open && ui.addHeaderButton?.bind(ui);
     const sleep = host.sleep.bind(host);
 
     const cache = new Map<string, CacheEntry>();
@@ -103,6 +125,8 @@ export function registerMemberCount(
     let redrawing = false;
     let expiryPending = false;
     let rateLimitedUntil = 0;
+    let header: Header | undefined;
+    let snapshot: Snapshot | undefined;
 
     function clearCache() {
         generation++;
@@ -113,7 +137,10 @@ export function registerMemberCount(
 
     function foregroundAccount() {
         let account: unknown;
-        try { account = currentPlace()?.currentUserId; } catch { }
+        try {
+            account = currentPlace()?.currentUserId;
+            if (discord?.foregroundUser && discord.foregroundUser() !== account) return null;
+        } catch { return null; }
         return isSnowflake(account) && (expectedAccount === undefined || account === expectedAccount) ? account : null;
     }
 
@@ -172,8 +199,10 @@ export function registerMemberCount(
         requesting = hover;
         let label: string | undefined;
         try {
-            const response = await get(`/guilds/${hover.guildId}?with_counts=true`);
-            if (!currentAccount(hover)) return;
+            const path = `/guilds/${hover.guildId}?with_counts=true`;
+            if (discord?.canReadForForeground && !discord.canReadForForeground(path)) return;
+            const response = await (scopedRead ? scopedRead(hover.accountId, path) : get?.(path));
+            if (!response || !currentAccount(hover)) return;
             if (response.status === 429) {
                 rateLimitedUntil = now() + rateLimitCooldown;
                 return;
@@ -274,8 +303,101 @@ export function registerMemberCount(
         })().catch(() => undefined);
     }
 
+    function closeSnapshot() {
+        const previous = snapshot;
+        snapshot = undefined;
+        try { previous?.page?.revoke(); } catch { }
+    }
+
+    function selected(): Snapshot | undefined {
+        if (!active || settings.memberCountEnabled === false) return;
+        try {
+            const { guildId, channelId, currentUserId } = currentPlace();
+            if (isSnowflake(currentUserId) && isSnowflake(guildId) && isSnowflake(channelId)
+                && currentUserId === foregroundAccount()) return { accountId: currentUserId, guildId, channelId };
+        } catch { }
+    }
+
+    function viewing(item: Snapshot) {
+        if (snapshot !== item) return false;
+        const place = selected();
+        if (place?.accountId === item.accountId && place.guildId === item.guildId && place.channelId === item.channelId) return true;
+        closeSnapshot();
+        return false;
+    }
+
+    function present(item: Snapshot, sections: Section[]) {
+        if (!open || !viewing(item)) return;
+        const next: Snapshot = { accountId: item.accountId, guildId: item.guildId, channelId: item.channelId };
+        snapshot = next;
+        try { item.page?.revoke(); } catch { }
+        if (!viewing(next)) return;
+        try {
+            const page = open({ title: panelTitle, sections, onClose() { if (snapshot === next) closeSnapshot(); } });
+            if (viewing(next)) {
+                next.page = page;
+                return next;
+            }
+            page.revoke();
+        } catch { if (snapshot === next) closeSnapshot(); }
+    }
+
+    async function inspect(item: Snapshot) {
+        if (!scopedRead || !viewing(item)) return;
+        const loading = present(item, [{ type: "text", text: "Lecture des effectifs…" }]);
+        if (!loading) return;
+        let label: string | undefined;
+        try {
+            const path = `/guilds/${item.guildId}?with_counts=true`;
+            if (now() >= rateLimitedUntil && (!discord?.canReadForForeground || discord.canReadForForeground(path))) {
+                const response = await scopedRead(item.accountId, path);
+                if (!viewing(loading)) return;
+                if (response.status === 429) rateLimitedUntil = now() + rateLimitCooldown;
+                else if (response.status === 200 && response.ok) label = readCounts(response.text(), item.guildId);
+            }
+        } catch { }
+        if (!viewing(loading)) return;
+        const sections: Section[] = [{ type: "text", text: label ?? (now() < rateLimitedUntil
+            ? "Discord limite la lecture des effectifs. Réessaie dans un moment." : unavailable) }];
+        if (voiceCount && settings.memberCountVoiceActivity) {
+            const visible = voiceCount.visibleTotal(loading);
+            sections.push({ type: "text", text: visible
+                ? formatCount(visible.count) + " en vocal dans " + (visible.rooms === 1 ? "1 salon visible" : visible.rooms + " salons visibles")
+                : "Le nombre de participants en vocal n’est pas encore vérifié." });
+        }
+        let result: Snapshot | undefined;
+        sections.push({ type: "buttons", buttons: [{ label: "Actualiser", onPress() {
+            if (result && viewing(result)) void inspect(result);
+        } }] });
+        result = present(loading, sections);
+    }
+
+    function browse() {
+        if (!open || !active || settings.memberCountEnabled === false || (snapshot && viewing(snapshot))) return;
+        const item = selected();
+        if (!item) {
+            try { ui.toast?.("Ouvre un salon de serveur pour voir les effectifs."); } catch { }
+            return;
+        }
+        snapshot = item;
+        void inspect(item);
+    }
+
+    function syncHeader() {
+        closeSnapshot();
+        const previous = header;
+        header = undefined;
+        try { previous?.remove?.(); } catch { }
+        if (!active || !addHeader || settings.memberCountEnabled === false || !settings.memberCountMemberList) return;
+        const next: Header = header = {};
+        try {
+            next.remove = addHeader({ icon: "res://ic_mana_users", label: panelTitle, onPress() { if (header === next) browse(); } });
+        } catch { header = undefined; }
+    }
+
     function refresh() {
         if (!active) return;
+        syncHeader();
         syncRow();
         voiceCount?.refresh();
         if (!enabled()) {
@@ -302,6 +424,11 @@ export function registerMemberCount(
         ...(includePluginSwitch && { memberCountEnabled: {
             type: "switch" as const, title: "Activer MemberCount", default: defaults.enabled === true, onChange: refresh
         } }),
+        ...(addHeader && { memberCountMemberList: {
+            type: "switch" as const, title: "Bouton d’effectifs près de la liste des membres",
+            default: (includePluginSwitch || defaults.enabled !== false) && defaults.memberList !== false, onChange: syncHeader
+        } }),
+        ...(open && { memberCountOpen: { type: "button" as const, title: panelTitle, onPress: browse } }),
         memberCountToolTip: {
             type: "switch",
             title: "Membres et présence dans l’infobulle serveur",
@@ -317,12 +444,14 @@ export function registerMemberCount(
     host.onAccountSwitch(accountId => {
         expectedAccount = isSnowflake(accountId) ? accountId : null;
         cacheAccount = null;
+        syncHeader();
         syncRow();
         clearCache();
         redraw();
     });
     host.onUnload(() => {
         active = false;
+        syncHeader();
         syncRow();
         clearCache();
         unmount();
@@ -330,6 +459,7 @@ export function registerMemberCount(
     refresh();
     return {
         title: "MemberCount",
+        ...(open && { buttons: [{ label: panelTitle, onPress: browse }] }),
         description: voiceCount ? "Affiche les effectifs du serveur dans son infobulle et les participants dans les salons vocaux visibles."
             : "Affiche les nombres approximatifs de membres et de personnes en ligne dans une infobulle serveur.",
         refresh

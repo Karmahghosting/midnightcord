@@ -356,5 +356,18 @@ export function createMemberVoiceCount(host: MemberVoiceCountHost, enabled: () =
         if (members.length === state.count - 1) return members.sort();
     }
 
-    return { refresh, occupancy, joinedRoomMembers };
+    function visibleTotal(scope: Scope) {
+        const expected = realm;
+        if (!expected || !sameScope(scope, expected) || !current(expected)) return;
+        let count = 0, rooms = 0;
+        for (const [channel, proof] of expected.rooms) {
+            if (proof === "rejected") continue;
+            if (proof !== "visible" || !expected.seeded.has(channel)) return;
+            rooms++;
+            count += expected.counts.get(channel) ?? 0;
+        }
+        if (rooms) return { count, rooms };
+    }
+
+    return { refresh, occupancy, joinedRoomMembers, visibleTotal };
 }

@@ -494,6 +494,7 @@ export const portableSettingFields = [
     { plugin: "RelationshipNotifier", option: "servers", key: "relationshipNotifierServers" },
     { plugin: "RelationshipNotifier", option: "groups", key: "relationshipNotifierGroups" },
     { plugin: "MemberCount", option: "toolTip", key: "memberCountToolTip" },
+    { plugin: "MemberCount", option: "memberList", key: "memberCountMemberList" },
     { plugin: "MemberCount", option: "voiceActivity", key: "memberCountVoiceActivity" },
     { plugin: "ChannelTabs", option: "enableNumberKeySwitching", key: "channelTabsNumberSwitching" },
     { plugin: "ChannelTabs", option: "openInNewTabAutoSwitch", key: "channelTabsOpenInNewTabAutoSwitch" },

@@ -99,6 +99,33 @@ function fixture(t, { enabled = true, supports = true, delayQuery, invalidRemova
 function initial(...voiceStates) { return { id: guild, voice_states: voiceStates }; }
 function state(user, channel, server = guild) { return { user_id: user, channel_id: channel, guild_id: server }; }
 
+test("the server summary includes only proven visible seeded voice rooms and drops incomplete totals", async t => {
+    const f = fixture(t);
+    const scope = { accountId: home, guildId: guild };
+    const summary = () => f.feature.visibleTotal(scope);
+    f.draw(voice);
+    f.draw(stage);
+    f.draw(hidden);
+    f.draw(text);
+    assert.equal(summary(), undefined);
+    await setImmediate();
+    assert.equal(summary(), undefined);
+    f.observe("initial", initial(state(home, voice), state(firstGuest, stage), state(secondGuest, hidden)));
+    assert.deepEqual(summary(), { count: 2, rooms: 2 });
+    assert.equal(f.feature.visibleTotal({ ...scope, accountId: second }), undefined);
+    assert.equal(f.feature.visibleTotal({ ...scope, guildId: secondGuild }), undefined);
+    f.observe("voice", state(firstGuest, hidden));
+    assert.deepEqual(summary(), { count: 1, rooms: 2 });
+    f.draw(notDrawn);
+    assert.equal(summary(), undefined);
+    await setImmediate();
+    assert.equal(summary(), undefined);
+    f.observe("initial", initial());
+    assert.deepEqual(summary(), { count: 0, rooms: 3 });
+    f.observe("channel-update", { id: voice });
+    assert.equal(summary(), undefined);
+});
+
 test("requires native visible-row proof and fails closed before counting any voice deltas", async t => {
     const unsupported = fixture(t, { supports: false });
     assert.equal(unsupported.feature, undefined);
