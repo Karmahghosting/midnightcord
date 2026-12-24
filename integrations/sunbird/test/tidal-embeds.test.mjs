@@ -17,10 +17,10 @@ function context(content = track, overrides = {}) {
     };
 }
 
-function fixture({ enabled = true, without } = {}) {
+function fixture({ enabled = true, without, player } = {}) {
     const place = { currentUserId: actor, channelId: channel, guildId: guild };
     const state = { account: actor, removed: false, accessoryRemoved: false };
-    const urls = [], events = {}, pages = [];
+    const urls = [], events = {}, pages = [], notices = [];
     let schema, menu, accessory, switchAccount, unload;
     const host = {
         settings: { define(spec) {
@@ -39,7 +39,9 @@ function fixture({ enabled = true, without } = {}) {
                 pages.push(page);
                 return page;
             },
-            openUrl(url) { urls.push(url); }
+            openUrl(url) { urls.push(url); },
+            toast(text) { notices.push(text); },
+            openOfficialPlayer: player
         },
         gateway: { messageUpdate: "update", messageDelete: "delete", messageDeleteBulk: "bulk" },
         on(name, fn) { events[name] = fn; },
@@ -49,7 +51,7 @@ function fixture({ enabled = true, without } = {}) {
     if (without) delete host.ui[without];
     const module = registerTidalEmbeds(host, { enabled });
     return {
-        module, state, place, urls, pages, menu, events,
+        module, state, place, urls, pages, menu, events, notices,
         render: ctx => accessory.render(ctx),
         show(ctx = context()) { menu.visible(ctx); menu.onPress(ctx); },
         press(index = 0) { pages.at(-1).sections.flatMap(row => row.buttons ?? [])[index].onPress(); },
@@ -58,6 +60,38 @@ function fixture({ enabled = true, without } = {}) {
         unload() { unload(); }
     };
 }
+
+test("the private SDK player opens a typed track or album only on explicit selection", () => {
+    const calls = [];
+    const f = fixture({ without: "openUrl", player: async (...args) => { calls.push(args); return true; } });
+    const row = context(track + " " + album);
+    f.render(row);
+    f.show(row);
+    assert.deepEqual(calls, []);
+    f.press(1);
+    f.press();
+    assert.deepEqual(calls, [[actor, "tidal-album", "6789", 0]]);
+    f.show(row);
+    f.press();
+    assert.deepEqual(calls[1], [actor, "tidal-track", "12345", 0]);
+    assert.deepEqual(f.urls, []);
+});
+
+test("player refusal does not navigate away and switch invalidates old controls", async () => {
+    for (const failed of [false, true]) {
+        let calls = 0;
+        const f = fixture({ player: async () => { calls++; if (failed) throw new Error(); return false; } });
+        f.show();
+        f.press();
+        await Promise.resolve();
+        assert.equal(f.notices.length, 1);
+        f.show();
+        f.switchTo(other);
+        f.press();
+        assert.equal(calls, 1);
+        assert.deepEqual(f.urls, []);
+    }
+});
 
 test("TidalEmbeds renders locally and transmits only a chosen public ID on explicit player press", () => {
     const f = fixture();

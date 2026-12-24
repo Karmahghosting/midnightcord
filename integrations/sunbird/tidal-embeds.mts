@@ -33,6 +33,7 @@ interface Host {
         supportsRevocablePageOnClose?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): { revoke(): void; };
         openUrl?(address: string): void;
+        openOfficialPlayer?(account: string, provider: "tidal-track" | "tidal-album", id: string, startSeconds: 0): Promise<boolean>;
         toast?(text: string): void;
     };
     gateway?: { messageUpdate?: unknown; messageDelete?: unknown; messageDeleteBulk?: unknown; };
@@ -88,14 +89,15 @@ export function registerTidalEmbeds(host: Host, defaults: { enabled?: boolean; }
     const { ui, discord, gateway } = host;
     if (typeof ui?.currentPlace !== "function" || typeof ui.addMessageAction !== "function"
         || typeof ui.openRevocablePage !== "function" || ui.supportsRevocablePageOnClose !== true
-        || typeof ui.openUrl !== "function" || typeof discord?.foregroundUser !== "function"
+        || (typeof ui.openOfficialPlayer !== "function" && typeof ui.openUrl !== "function") || typeof discord?.foregroundUser !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function"
         || typeof host.on !== "function" || gateway?.messageUpdate == null
         || gateway.messageDelete == null || gateway.messageDeleteBulk == null) return;
     const foreground = discord.foregroundUser.bind(discord);
     const place = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
-    const launch = ui.openUrl.bind(ui);
+    const player = typeof ui.openOfficialPlayer === "function" ? ui.openOfficialPlayer.bind(ui) : undefined;
+    const launch = !player && typeof ui.openUrl === "function" ? ui.openUrl.bind(ui) : undefined;
     let account: string | null | undefined;
     let active = true;
     let offered: Selection | undefined;
@@ -142,17 +144,27 @@ export function registerTidalEmbeds(host: Host, defaults: { enabled?: boolean; }
         close();
         const view: Page = page = { selection };
         const sections: Section[] = [
-            { type: "text", text: "Le lecteur s’ouvre dans le navigateur. Seul l’identifiant du titre ou de l’album choisi est transmis à TIDAL." }
+            { type: "text", text: player
+                ? "Le lecteur officiel TIDAL s’ouvre dans une fenêtre privée de Sunbird après ton choix."
+                : "Le lecteur s’ouvre dans le navigateur. Seul l’identifiant du titre ou de l’album choisi est transmis à TIDAL." }
         ];
         for (const item of selection.media) {
             sections.push({ type: "text", text: label(item) });
             sections.push({ type: "buttons", buttons: [{
                 label: item.kind === "tracks" ? "Écouter le titre" : "Ouvrir l’album",
-                onPress() {
+                async onPress() {
                     if (page !== view || !view.handle) return;
                     close();
                     if (!current(selection.scope)) return;
-                    try { launch(`https://embed.tidal.com/${item.kind}/${item.id}?disableAnalytics=true`); }
+                    if (player) {
+                        try {
+                            const kind = item.kind === "tracks" ? "tidal-track" : "tidal-album";
+                            if (await player(selection.scope.owner, kind, item.id, 0)) return;
+                        } catch { }
+                        if (current(selection.scope)) ui?.toast?.("Le lecteur TIDAL de Sunbird est occupé ou indisponible.");
+                        return;
+                    }
+                    try { launch?.(`https://embed.tidal.com/${item.kind}/${item.id}?disableAnalytics=true`); }
                     catch { ui?.toast?.("Impossible d’ouvrir le lecteur TIDAL."); }
                 }
             }] });
@@ -198,6 +210,8 @@ export function registerTidalEmbeds(host: Host, defaults: { enabled?: boolean; }
     host.onUnload(() => { active = false; offered = undefined; close(); accessory?.(); remove(); });
     return {
         title: "TidalEmbeds",
-        description: "Repère les liens TIDAL et ouvre le lecteur officiel dans le navigateur après sélection."
+        description: player
+            ? "Repère les liens TIDAL et ouvre le titre ou l’album sélectionné dans le lecteur de Sunbird."
+            : "Repère les liens TIDAL et ouvre le lecteur officiel dans le navigateur après sélection."
     };
 }
