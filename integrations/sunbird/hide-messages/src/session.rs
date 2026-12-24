@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::message_menu_scope::Selection;
 
 const MIN: u64 = 10_000_000_000_000_000;
 pub const LIMIT: usize = 1024;
+const MAX_PEERS: usize = 64;
 
 pub fn account(current: Option<u64>, foreground: Option<u64>) -> Option<u64> {
     current.filter(|&id| id >= MIN && foreground == Some(id))
@@ -14,7 +15,7 @@ pub fn account(current: Option<u64>, foreground: Option<u64>) -> Option<u64> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Target {
     pub scope: Selection,
-    author: u64,
+    pub author: u64,
 }
 
 impl Target {
@@ -34,6 +35,9 @@ pub struct Session {
     owner: Option<u64>,
     entries: BTreeMap<(u64, u64), Target>,
     offered: Option<(Target, bool)>,
+    peers: BTreeSet<(u64, u64)>,
+    offered_peer: Option<(Target, bool, u64)>,
+    serial: u64,
 }
 
 impl Session {
@@ -47,19 +51,55 @@ impl Session {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.offered = None;
+        self.peers.clear();
+        self.offered_peer = None;
     }
 
     pub fn contains(&self, target: Target) -> bool {
         self.owner == Some(target.scope.account)
-            && self.entries.get(&(target.scope.channel, target.scope.message)) == Some(&target)
+            && (self.hidden_peer(target) || self.entries.get(&(target.scope.channel, target.scope.message)) == Some(&target))
+    }
+
+    fn hidden_peer(&self, target: Target) -> bool {
+        target.scope.guild.is_none() && self.peers.contains(&(target.scope.channel, target.author))
+    }
+
+    pub fn offer_peer(&mut self, target: Target, hide: bool) -> bool {
+        if self.owner != Some(target.scope.account) || target.scope.guild.is_some() || self.hidden_peer(target) == hide {
+            return false;
+        }
+        let Some(next) = self.serial.checked_add(1) else { return false };
+        self.serial = next;
+        self.offered_peer = Some((target, hide, next));
+        true
+    }
+
+    pub fn peer_ticket(&self, target: Target, hide: bool) -> Option<u64> {
+        let (offered, action, serial) = self.offered_peer?;
+        (target == offered && hide == action && self.owner == Some(target.scope.account)).then_some(serial)
+    }
+
+    pub fn confirm_peer(&mut self, target: Target, hide: bool, serial: u64, verified: bool) -> Result<bool, ()> {
+        if self.peer_ticket(target, hide) != Some(serial) { return Ok(false); }
+        self.offered_peer = None;
+        if !verified { return Ok(false); }
+        self.offered = None;
+        let key = (target.scope.channel, target.author);
+        if hide {
+            if self.peers.len() >= MAX_PEERS { return Err(()); }
+            Ok(self.peers.insert(key))
+        } else {
+            Ok(self.peers.remove(&key))
+        }
     }
 
     pub fn active_in(&self, owner: u64, channel: u64) -> bool {
-        self.owner == Some(owner) && self.entries.range((channel, 0)..=(channel, u64::MAX)).next().is_some()
+        self.owner == Some(owner) && (self.entries.range((channel, 0)..=(channel, u64::MAX)).next().is_some()
+            || self.peers.range((channel, 0)..=(channel, u64::MAX)).next().is_some())
     }
 
     pub fn offer(&mut self, target: Target, hide: bool) -> bool {
-        if self.owner != Some(target.scope.account) || self.contains(target) == hide {
+        if self.owner != Some(target.scope.account) || self.hidden_peer(target) || self.contains(target) == hide {
             return false;
         }
         self.offered = Some((target, hide));
@@ -139,6 +179,49 @@ mod tests {
     fn hide(state: &mut Session, item: Target) {
         assert!(state.offer(item, true));
         assert_eq!(state.confirm(item, true), Ok(true));
+    }
+
+    #[test]
+    fn private_masks_cover_only_the_selected_peer_and_keep_individual_selections() {
+        let mut state = session();
+        let item = target(MESSAGE);
+        hide(&mut state, item);
+        assert!(state.offer_peer(item, true));
+        let ticket = state.peer_ticket(item, true).unwrap();
+        assert_eq!(state.confirm_peer(item, true, ticket, true), Ok(true));
+        let later = target(MESSAGE + 1);
+        assert!(state.contains(later));
+        assert!(state.active_in(OWNER, CHANNEL));
+        assert!(!state.offer(later, false));
+        assert!(!state.contains(Target { author: AUTHOR + 1, ..later }));
+        let other_channel = Selection { channel: CHANNEL + 1, ..later.scope };
+        assert!(!state.contains(Target { scope: other_channel, ..later }));
+        let server = Target { scope: Selection { guild: Some(MIN + 8), ..later.scope }, ..later };
+        assert!(!state.contains(server));
+        assert!(!state.offer_peer(server, true));
+        assert!(state.offer_peer(later, false));
+        let show = state.peer_ticket(later, false).unwrap();
+        assert_eq!(state.confirm_peer(later, false, show, true), Ok(true));
+        assert!(state.contains(item));
+        assert!(!state.contains(later));
+    }
+
+    #[test]
+    fn private_masks_require_positive_cache_verification_and_reject_stale_tickets() {
+        let mut state = session();
+        let item = target(MESSAGE);
+        assert!(state.offer_peer(item, true));
+        let first = state.peer_ticket(item, true).unwrap();
+        assert_eq!(state.confirm_peer(item, true, first, false), Ok(false));
+        assert_eq!(state.confirm_peer(item, true, first, true), Ok(false));
+        assert!(state.offer_peer(item, true));
+        let second = state.peer_ticket(item, true).unwrap();
+        state.observe(None);
+        state.observe(Some(OWNER));
+        assert!(state.offer_peer(item, true));
+        assert_eq!(state.confirm_peer(item, true, second, true), Ok(false));
+        assert!(!state.contains(item));
+        assert!(!state.active_in(OWNER, CHANNEL));
     }
 
     #[test]

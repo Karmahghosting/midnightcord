@@ -14,6 +14,7 @@ use sunbird::plugin::{
     json::{Kind, Value},
     rewrite::intercept,
     settings::{Kind as SettingKind, Spec, define},
+    stores::{Cell, sql},
     ui::{Action, Choice, MessageAction, add_message_action, current_place, toast},
 };
 use sunbird_sdk::{Api, Event};
@@ -23,10 +24,12 @@ const SHOW: u32 = 2;
 const EVENT: u32 = 3;
 const HISTORY: u32 = 4;
 const SEARCH: u32 = 5;
+const HIDE_PEER: u32 = 6;
+const SHOW_PEER: u32 = 7;
 const RESET: &str = "clearHiddenMessages";
 
 struct Hooks {
-    _actions: [Action; 2],
+    _actions: [Action; 4],
     _events: [Subscription; 2],
     _responses: [Interceptor; 4],
 }
@@ -129,7 +132,7 @@ struct MidnightcordHideMessages;
 
 #[sunbird_sdk::plugin(
     platform: "desktop",
-    grants: [rewrite, discord_write],
+    grants: [rewrite, discord_write, gateway],
     enabled: false,
     description: "Masque temporairement un message reçu à son prochain chargement, depuis le menu du message.",
     author: "Midnightcord, port de HideMessages par yash",
@@ -142,6 +145,8 @@ impl Plugin for MidnightcordHideMessages {
             _actions: [
                 action(HIDE, "Masquer pour cette session au prochain chargement")?,
                 action(SHOW, "Réafficher le message au prochain chargement")?,
+                action(HIDE_PEER, "Masquer les messages de cette personne dans ce MP")?,
+                action(SHOW_PEER, "Réafficher les messages de cette personne dans ce MP")?,
             ],
             _events: [
                 intercept(EVENT, Event::MessageCreate.name(), all).map_err(|e| e.name().to_owned())?,
@@ -162,7 +167,7 @@ impl Plugin for MidnightcordHideMessages {
     }
 
     async fn account_switched(_user: u64) {
-        SESSION.set(Session::default());
+        SESSION.with_borrow_mut(|state| state.observe(None));
     }
 
     async fn setting_pressed(key: String) {
@@ -173,14 +178,34 @@ impl Plugin for MidnightcordHideMessages {
     }
 
     fn action_visible(tag: u32, message: &Message) -> bool {
-        if !matches!(tag, HIDE | SHOW) { return false; }
+        if !matches!(tag, HIDE | SHOW | HIDE_PEER | SHOW_PEER) { return false; }
         let Some(item) = selected(message) else { return false };
-        SESSION.with_borrow_mut(|state| state.offer(item, tag == HIDE))
+        SESSION.with_borrow_mut(|state| match tag {
+            HIDE_PEER | SHOW_PEER => state.offer_peer(item, tag == HIDE_PEER),
+            _ => state.offer(item, tag == HIDE),
+        })
     }
 
     async fn message_action(tag: u32, child: Option<u32>, message: &Message) {
-        if child.is_some() || !matches!(tag, HIDE | SHOW) { return; }
+        if child.is_some() || !matches!(tag, HIDE | SHOW | HIDE_PEER | SHOW_PEER) { return; }
         let Some(item) = selected(message) else { return };
+        if matches!(tag, HIDE_PEER | SHOW_PEER) {
+            let hide = tag == HIDE_PEER;
+            let Some(serial) = SESSION.with_borrow(|state| state.peer_ticket(item, hide)) else { return };
+            // A missing guild id alone is not proof of a private channel.
+            let params = vec![item.scope.account.to_string(), item.scope.channel.to_string(), item.author.to_string()];
+            let verified = sql(include_str!("../../home-typing/src/private-channel.sql").to_owned(), params).await
+                .is_ok_and(|rows| matches!(rows.rows.as_slice(), [row] if matches!(row.as_slice(), [Cell::Integer(1)])));
+            if selected(message) != Some(item) { return; }
+            match SESSION.with_borrow_mut(|state| state.confirm_peer(item, hide, serial, verified)) {
+                Ok(true) if hide => toast("Les messages de cette personne seront masqués ici au prochain chargement."),
+                Ok(true) => toast("Les messages seront réaffichés au prochain chargement, sauf ceux masqués individuellement."),
+                Ok(false) if !verified => toast("Impossible de vérifier cette conversation privée."),
+                Ok(false) => {}
+                Err(()) => toast("Limite de 64 personnes masquées en MP pour cette session."),
+            }
+            return;
+        }
         match SESSION.with_borrow_mut(|state| state.confirm(item, tag == HIDE)) {
             Ok(true) if tag == HIDE => toast("Ce message sera masqué au prochain chargement, pour cette session."),
             Ok(true) => toast("Ce message sera réaffiché au prochain chargement."),
