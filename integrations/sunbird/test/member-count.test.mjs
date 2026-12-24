@@ -216,7 +216,7 @@ function fixture({ defaults = {}, account = home, noAccountApi = false, noLatest
     };
 }
 
-test("the optional channel counter uses only the visible active guild and current owner's cache", async t => {
+async function channelCounter(t, channelDoc = { type: 0 }) {
     const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
@@ -225,7 +225,7 @@ test("the optional channel counter uses only the visible active guild and curren
     const padded = id => id.padStart(20, "0");
     const put = (table, key, value) => db.prepare("INSERT OR REPLACE INTO " + table + " VALUES (?,?)").run(key, JSON.stringify(value));
     put("meta", "me", { id: home });
-    put("channels", padded(guild) + ":" + padded(channel), { id: channel, guild_id: guild, type: 0 });
+    put("channels", padded(guild) + ":" + padded(channel), { id: channel, guild_id: guild, ...channelDoc });
     put("guilds", padded(guild), { properties: { id: guild }, member_count: 346 });
     let row, unload, switchAccount;
     let reads = 0;
@@ -260,12 +260,23 @@ test("the optional channel counter uses only the visible active guild and curren
     assert.equal(row.render(ctx), null);
     await flush();
     assert.deepEqual(redraw, [channel]);
-    assert.equal(row.render(ctx), "346 membres");
-    assert.equal(reads, 1);
+    const label = row.render(ctx);
+    const queries = reads;
     switchAccount(other);
     assert.equal(row.render(ctx), null);
     unload();
     assert.equal(row, undefined);
+    return { label, queries };
+}
+
+test("the optional channel counter uses only the visible active guild and current owner's cache", async t => {
+    assert.deepEqual(await channelCounter(t), { label: "346 membres", queries: 2 });
+});
+
+test("an active thread shows its own member count, capped like Discord at 50", async t => {
+    assert.deepEqual(await channelCounter(t, { type: 11, member_count: 7 }), { label: "7 membres dans le fil", queries: 1 });
+    assert.deepEqual(await channelCounter(t, { type: 12, member_count: 50 }), { label: "50 membres ou plus dans le fil", queries: 1 });
+    assert.deepEqual(await channelCounter(t, { type: 0, member_count: 7 }), { label: "346 membres", queries: 2 });
 });
 
 test("requires foreground proof and the native tooltip capabilities", () => {

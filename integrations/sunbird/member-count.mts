@@ -70,12 +70,23 @@ WHERE COALESCE(JSON_EXTRACT(doc, '$.id'), JSON_EXTRACT(doc, '$.properties.id')) 
  AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null','false')
  AND JSON_TYPE(doc, '$.member_count') = 'integer';`;
 
+const threadMembers = verifiedReplyChannel + `
+SELECT JSON_EXTRACT(channel.doc, '$.member_count') AS total FROM channel
+WHERE EXISTS (SELECT 1 FROM scope) AND JSON_EXTRACT(channel.doc, '$.type') IN (10, 11, 12)
+ AND JSON_TYPE(channel.doc, '$.member_count') = 'integer';`;
+const threadCountLimit = 50;
+
 function isCount(value: unknown): value is number {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function formatCount(count: number) {
     return String(count).replace(/\B(?=(\d{3})+(?!\d))/g, "\u202f");
+}
+
+function threadLabel(count: number) {
+    if (count >= threadCountLimit) return threadCountLimit + " membres ou plus dans le fil";
+    return count + (count === 1 ? " membre dans le fil" : " membres dans le fil");
 }
 
 function readCounts(text: unknown, guildId: string) {
@@ -258,9 +269,23 @@ export function registerMemberCount(
             && place.guildId === state.guild && place.channelId === state.channel;
     }
 
+    async function readThread(accountId: string, guildId: string, channelId: string) {
+        const args = logScopeArgs({ accountId, guildId, channelId });
+        if (!args) return;
+        const rows = await host.stores?.sql<{ total: unknown }>(threadMembers, ...args);
+        return rows?.length === 1 && isCount(rows[0].total) && rows[0].total > 0 ? threadLabel(rows[0].total) : undefined;
+    }
+
     async function readTotal(state: NonNullable<typeof display>) {
         const args = logScopeArgs({ accountId: state.owner, guildId: state.guild, channelId: state.channel });
         if (!args || !inView(state)) return;
+        const thread = await readThread(state.owner, state.guild, state.channel);
+        if (!inView(state)) return;
+        if (thread) {
+            state.text = thread;
+            row?.update?.(state.channel);
+            return;
+        }
         const result = await host.stores?.sql<{ total: unknown }>(currentMembers, ...args, state.guild.padStart(20, "0"));
         if (!inView(state) || result?.length !== 1 || !isCount(result[0].total) || result[0].total < 1) return;
         const total = result[0].total;
@@ -357,8 +382,12 @@ export function registerMemberCount(
             }
         } catch { }
         if (!viewing(loading)) return;
+        let thread: string | undefined;
+        try { thread = await readThread(item.accountId, item.guildId, item.channelId); } catch { }
+        if (!viewing(loading)) return;
         const sections: Section[] = [{ type: "text", text: label ?? (now() < rateLimitedUntil
             ? "Discord limite la lecture des effectifs. Réessaie dans un moment." : unavailable) }];
+        if (thread) sections.push({ type: "text", text: thread });
         if (voiceCount && settings.memberCountVoiceActivity) {
             const visible = voiceCount.visibleTotal(loading);
             sections.push({ type: "text", text: visible
