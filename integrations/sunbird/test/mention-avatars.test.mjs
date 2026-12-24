@@ -99,6 +99,30 @@ test("gallery matches literal users and roles in order and resolves only request
     assert.doesNotMatch(JSON.stringify(f.pages), /Privé|1000000000000000[1-4]/);
 });
 
+test("guild mentions prefer the member avatar and nickname only in their original server", t => {
+    const f = fixture(t);
+    const profile = { guild_id: guild, user: { id: person }, nick: "Alicia", avatar: "a_" + hash };
+    const show = (fields, guild_id = guild) => {
+        f.show(context(literal, { guild_id, mentions: [{ ...member, member: { ...profile, ...fields } }] }));
+        return f.pages.at(-1).sections[0];
+    };
+    assert.equal(show({}).title, "@Alicia");
+    assert.equal(show({}).url, `https://cdn.discordapp.com/guilds/${guild}/users/${person}/avatars/a_${hash}.webp?size=128`);
+    for (const fields of [{ guild_id: other }, { user: { id: other } }, { avatar: hash + "/" }, { avatar: null }]) {
+        assert.equal(show(fields).url, `https://cdn.discordapp.com/avatars/${person}/${hash}.webp?size=128`);
+        assert.equal(show(fields).title, "@Alice");
+    }
+    f.place.guildId = null;
+    assert.equal(show({ guild_id: undefined }, null).title, "@Alice");
+});
+
+test("code, spoiler, link and escaped references stay hidden while other mentions still work", t => {
+    const f = fixture(t);
+    f.show(context(`||${roleToken}|| \`${roleToken}\` \\${roleToken} https://example.test/${roleToken} ${literal}`));
+    assert.deepEqual(f.pages[0].sections.map(item => item.title), ["@Alice"]);
+    assert.deepEqual(f.reads, []);
+});
+
 test("personal mentions in DMs use verified default avatars and the classic @ preference", t => {
     const f = fixture(t, { showAtSymbol: false });
     f.place.guildId = null;

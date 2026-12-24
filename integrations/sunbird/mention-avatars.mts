@@ -8,9 +8,13 @@ import { logScopeArgs, type MessageLogPlace, type MessageLogStores, nonVisibleLo
 import { isSnowflake } from "./portable-settings.mjs";
 import { verifiedReplyChannel } from "./quick-reply-cache.mts";
 import { safeProfileName } from "./save-profile-fields.mts";
+import { visibleExpressionSegments } from "./visible-expression-markup.mts";
 
 type Place = { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
-type User = { id?: string; avatar?: unknown; username?: unknown; global_name?: unknown; discriminator?: unknown; };
+type User = {
+    id?: string; avatar?: unknown; username?: unknown; global_name?: unknown; discriminator?: unknown;
+    member?: { guild_id?: unknown; user?: { id?: unknown; }; avatar?: unknown; nick?: unknown; };
+};
 type Context = Place & { messageId: string; message?: {
     id?: string; channel_id?: string; guild_id?: string | null; type?: number; flags?: number | null;
     content?: string; mentions?: User[]; mention_roles?: string[]; deleted?: boolean; deleted_at?: unknown;
@@ -68,6 +72,17 @@ SELECT JSON_EXTRACT(doc, '$.id') AS id, JSON_EXTRACT(doc, '$.name') AS name, JSO
 FROM entries WHERE (SELECT COUNT(*) FROM entries) <= 512 AND JSON_EXTRACT(doc, '$.id') IN (SELECT value FROM JSON_EACH(?5))
 GROUP BY JSON_EXTRACT(doc, '$.id') HAVING COUNT(*) = 1`;
 
+function memberPhoto(guild: string | null, id: string, user: User) {
+    const member = user.member;
+    if (!guild || !member || (member.guild_id != null && member.guild_id !== guild)
+        || (member.user != null && member.user.id !== id)
+        || typeof member.avatar !== "string" || !/^(?:a_)?[a-f0-9]{32}(?![\s\S])/.test(member.avatar)) return;
+    return {
+        url: cdn + "guilds/" + guild + "/users/" + id + "/avatars/" + member.avatar + ".webp?size=128",
+        label: safeProfileName(member.nick)
+    };
+}
+
 function avatar(id: string, user: User) {
     if (typeof user.avatar === "string" && /^(?:a_)?[a-f0-9]{32}(?![\s\S])/.test(user.avatar))
         return cdn + "avatars/" + id + "/" + user.avatar + ".webp?size=128";
@@ -77,17 +92,21 @@ function avatar(id: string, user: User) {
         return cdn + "embed/avatars/" + Number(user.discriminator) % 5 + ".png";
 }
 
+function* visibleMentions(content: string) {
+    for (const part of visibleExpressionSegments(content)) yield* part.matchAll(/<@([!&]?)([1-9]\d{16,19})>/g);
+}
+
 function mentions(row: NonNullable<Context["message"]>, guildId: string | null, hasCache: boolean) {
     const { content, flags } = row;
     if (row.deleted || row.deleted_at != null || row.redacted || row.hidden || row.ephemeral
         || (row.type !== undefined && row.type !== 0 && row.type !== 19)
         || (flags != null && (!Number.isInteger(flags) || flags < 0 || flags > 0xffffffff || (flags & hidden)))
         || typeof content !== "string" || content.length > 4000 || !content.includes("<@")
-        || /[\p{Cf}\p{Surrogate}]|`|\|\||\\<@/u.test(content)) return [];
+        || /[\p{Cf}\p{Surrogate}]/u.test(content)) return [];
     const users = Array.isArray(row.mentions) && row.mentions.length <= 100 ? row.mentions : [];
     const roles = guildId && hasCache && Array.isArray(row.mention_roles) && row.mention_roles.length <= 100 ? row.mention_roles : [];
     const entries = new Map<string, Entry>();
-    for (const match of content.matchAll(/<@([!&]?)([1-9]\d{16,19})>/g)) {
+    for (const match of visibleMentions(content)) {
         const id = match[2];
         if (!isSnowflake(id) || entries.has(id)) continue;
         if (match[1] === "&") {
@@ -96,8 +115,9 @@ function mentions(row: NonNullable<Context["message"]>, guildId: string | null, 
             const matches = users.filter(item => item?.id === id);
             if (matches.length !== 1) continue;
             const user = matches[0];
-            const url = avatar(id, user);
-            const label = safeProfileName(user.global_name) ?? safeProfileName(user.username);
+            const profile = row.guild_id === guildId ? memberPhoto(guildId, id, user) : undefined;
+            const url = profile?.url ?? avatar(id, user);
+            const label = profile?.label ?? safeProfileName(user.global_name) ?? safeProfileName(user.username);
             if (url && label) entries.set(id, { id, user: { url, label } });
         }
         if (entries.size === limit) break;
