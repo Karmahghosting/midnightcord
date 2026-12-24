@@ -1,6 +1,6 @@
 # Suivi du portage de Midnightcord
 
-Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midnightcord/tree/5abb05f584dc040204e292dc0f0691016769b929/src) après le commit `4aa0e49f`. Le relevé compte une fois chaque nom de plugin de bureau, y compris les modules renommés pour Sunbird. Il exclut les modules internes et les cibles réservées au Web ou à Equibop.
+Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midnightcord/tree/5abb05f584dc040204e292dc0f0691016769b929/src) sur la branche `dev/rust`. Le relevé compte une fois chaque nom de plugin de bureau, y compris les modules renommés pour Sunbird. Il exclut les modules internes et les cibles réservées au Web ou à Equibop.
 
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
@@ -8,7 +8,11 @@ Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midn
 | Hérités | 102 | 56 | 120 | 278 |
 | Total | 171 | 70 | 175 | 416 |
 
+La jauge de [midnightcord.fr](https://midnightcord.fr/) mesure la part des plugins dont au moins une fonction a été portée. Elle additionne les colonnes « Partiels identifiés » et « À vérifier » et divise le résultat par le total. Pour chaque nouveau portage, déplacer le plugin dans sa ligne d’origine et actualiser la ligne Total au même commit. Le site relit ce tableau automatiquement.
+
 Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 175 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
+
+Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cfa6391270ecad36af3d3023c07d3eed67bad42) contient 81 composants WASM. Chacun a réussi un cycle d’activation, de désactivation et de réactivation dans le simulateur Windows de Sunbird. Plusieurs plugins utilisent le même composant. Le nombre de composants ne sert donc pas au calcul de la jauge.
 
 ## Dernières intégrations
 
@@ -51,7 +55,7 @@ Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont
 | ContentWarning | [`65d587c`](https://github.com/Karmahghosting/midnightcord/commit/65d587c9384ab9d4e25063ed1da7abe153159dc9) | Les fichiers joints reçoivent aussi un spoiler local si le texte correspond. Les aperçus enrichis et le survol restent à traiter. |
 | BetterBanReasons | [`6668bb4`](https://github.com/Karmahghosting/midnightcord/commit/6668bb4db7447a92bd5784c340d0ef0cfd143734) | Motif ponctuel et choix de durée par motif. Copie et rappel de la durée, sans remplissage du formulaire de bannissement. |
 | WhosWatching | [`f991f68`](https://github.com/Karmahghosting/midnightcord/commit/f991f68e77817a128cdfe5421e01e9e588477167) | Sur demande, jusqu’à quatre spectateurs dans l’infobulle de l’en-tête du salon. La liste dépend des événements du partage. |
-| CharacterCounter | [Module](character-counter/src/plugin.rs) | Compteur natif sur les versions compatibles avec `composer-count`. Fenêtre de secours si l’hôte refuse la décoration. La 2.0.102170 échoue au contrôle du compteur natif. |
+| CharacterCounter | [Module](character-counter/src/plugin.rs) | Compteur natif sur les versions compatibles avec `composer-count`. Fenêtre de secours si l’hôte refuse la décoration. Compteur reconnu sur la 2.0.102170. Affichage à vérifier en session. |
 
 ## Premier lot
 
@@ -62,7 +66,7 @@ Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont
 | UniversalMention | [`fa628e6`](https://github.com/Karmahghosting/midnightcord/commit/fa628e61d7c2444129c79bbde1881ab6b4942efc) | Suggestions en direct dans un champ ancré au composeur. Insertion après vérification. Pas d’autocomplétion sur le caractère @ du champ natif. |
 | VencordToolbox | [`fb31e09`](https://github.com/Karmahghosting/midnightcord/commit/fb31e09daea4bb1f008bd6a076d12071a2c03b03) | Raccourcis QuickCSS, catalogue de thèmes, dossier local et rechargement selon les capacités disponibles. Les sous-menus Electron ne sont pas repris. |
 | BetterGifPicker | [`8e40eeb`](https://github.com/Karmahghosting/midnightcord/commit/8e40eebb8561b6114945e07b406483edf4df8825) | Accès aux favoris depuis le menu contextuel natif d’un GIF, insertion dans le brouillon et maintien facultatif du panneau. L’onglet initial appartient à Discord. |
-| SuperReactionTweaks | [Module](always-super/src/plugin.rs) | Détection Nitro avec identifiants texte ou entiers. Réglage Discord commun aux animations des émojis et super-réactions après confirmation sur les versions compatibles. La commande de réglages échoue au contrôle de la 2.0.102170. Le plafond simultané et le mode illimité restent indisponibles. |
+| SuperReactionTweaks | [Module](always-super/src/plugin.rs) | Détection Nitro avec identifiants texte ou entiers. Réglage Discord commun aux animations des émojis et super-réactions après confirmation sur les versions compatibles. Commande reconnue sur la 2.0.102170. Effet à vérifier en session. Le plafond simultané et le mode illimité restent indisponibles. |
 | BlockKeywords | [`427f71b`](https://github.com/Karmahghosting/midnightcord/commit/427f71b1e1b79a9e1ab24b8995259d6a858b5d8b) | Filtre local des textes et aperçus par mots ou expressions Rust avec testeur dans les réglages. Les mises à jour sans auteur sont conservées. Vérifier le testeur dans le client. |
 | StickerBlocker | [`14ff1d3`](https://github.com/Karmahghosting/midnightcord/commit/14ff1d3124e2d7a5c1f55d544641cf180737ab96) | Masquage et déblocage depuis un message ou les réglages, au prochain chargement. Le sélecteur d’autocollants et les boutons directement dans le message restent à porter. Lottie est exclu du menu. |
 | ClientSideBlock | [`8d0414d`](https://github.com/Karmahghosting/midnightcord/commit/8d0414db8457b44aa10849539f5ddf5c32a5b744) | Contrôle des citations et filtrage des messages, des épingles et de la recherche dans un contexte vérifié. Les listes de membres, les rôles et le vocal restent à traiter. |
@@ -70,9 +74,11 @@ Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont
 
 ## Points à valider sur le client
 
-Le [fork Windows x64](https://github.com/Karmahghosting/sunbird/tree/6518c7adfa6082275b08b34e9addb8e32bd60750) fournit les fonctions natives supplémentaires. Le ZIP contient les plugins. L’hôte Sunbird doit être compilé séparément. Les essais QuickJS, SQLite et WASM utilisent des comptes fictifs. Ils ne valident ni le démarrage de Discord Rust 2.0.102170 ni le rendu des éléments. Les lignes de salons visibles exigent le SDK du fork, notamment pour MemberCount, VoiceChannelSearch et WaitForSlot.
+Le [fork Windows x64](https://github.com/Karmahghosting/sunbird/tree/2505a3f48d746749b659148516ddff7226025aca) fournit les fonctions natives supplémentaires. Le ZIP contient les plugins. L’hôte Sunbird doit être compilé séparément. Les essais QuickJS, SQLite et WASM utilisent des comptes fictifs. Ils ne valident ni le démarrage de Discord Rust 2.0.102170 ni le rendu des éléments. Les lignes de salons visibles exigent le SDK du fork, notamment pour MemberCount, VoiceChannelSearch et WaitForSlot.
 
-Le contrôle hors ligne du fichier Windows x64 2.0.102170 trouve 98 points de compatibilité sur 150 dans le fork. Le [projet amont](https://github.com/sunbird-tools/sunbird/tree/bce75ed94b862a1ddd5fa1db0b7343bd4e681302) en trouve 145 sur 185. Les deux contrôles échouent notamment pour le compteur et plusieurs composants des paramètres. Les deux listes de contrôles diffèrent. Aucune session Discord n’a été lancée pour ces essais.
+Après intégration de la [préversion Windows de Sunbird](https://github.com/sunbird-tools/sunbird/commit/8c0f8bf4c0f4344cbe4790bcf64fe4f213938b2a), le contrôle hors ligne de Discord Windows x64 2.0.102170 réussit sur les 184 points examinés. Les 52 points auparavant en échec sont tous reconnus, y compris les favoris, le compteur du composeur et les paramètres. Ce contrôle lit l’exécutable sans démarrer le client.
+
+Les tests du fork couvrent 703 tests unitaires et sept scénarios isolés. Le coordinateur compilé reçoit les API du moteur Windows. Les scénarios GIF vérifient la relecture, l’ordre, la déduplication et la révocation des opérations lors d’un changement de compte. Le scénario Cloud vérifie l’accord, la synchronisation avec le composant WASM et la révocation. Les transports utilisent des données fictives. Il reste à observer les favoris dans le sélecteur après redémarrage et la restauration Cloud dans une vraie session.
 
 ### Vérification du lot [`e258d51`](https://github.com/Karmahghosting/midnightcord/commit/e258d5121141894b8e8190e175a33c87ffd1bae2) à [`b338b6e`](https://github.com/Karmahghosting/midnightcord/commit/b338b6e06f86858ea41c49b3f038f560102e1811)
 
