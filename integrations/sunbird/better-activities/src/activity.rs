@@ -6,6 +6,9 @@ use serde_json::Value;
 
 const MAX_USERS: usize = 512;
 const MAX_ACTIVITIES: usize = 8;
+// Root, previous, next and a direct selection for each activity. Never
+// reuse a page's tags, even when a presence update closes it.
+pub(crate) const PAGE_TAGS: u32 = MAX_ACTIVITIES as u32 + 3;
 const MAX_AGE: u64 = 10 * 60_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,6 +79,24 @@ impl Activity {
     pub fn title(&self) -> String {
         if self.kind.label() == self.name { self.name.clone() }
         else { format!("{} · {}", self.kind.label(), self.name) }
+    }
+
+    pub fn subtitle(&self) -> String {
+        let mut extra = Vec::new();
+        for field in [self.details.as_deref(), self.state.as_deref()].into_iter().flatten() {
+            if field != self.name && !extra.contains(&field) { extra.push(field); }
+        }
+        extra.join(" · ")
+    }
+}
+
+pub(crate) fn carousel_index(root: u32, tag: u32, current: usize, count: usize) -> Option<usize> {
+    if current >= count || count > MAX_ACTIVITIES { return None; }
+    match tag.checked_sub(root)? {
+        1 => Some((current + count - 1) % count),
+        2 => Some((current + 1) % count),
+        n if n >= 3 && (n - 3) < count as u32 => Some((n - 3) as usize),
+        _ => None,
     }
 }
 
@@ -190,6 +211,30 @@ mod tests {
             ]
         });
         (cache, event)
+    }
+
+    #[test]
+    fn carousel_wraps_jumps_and_rejects_stale_pages_or_selections() {
+        let root = PAGE_TAGS;
+        assert_eq!(carousel_index(root, root + 1, 0, 3), Some(2));
+        assert_eq!(carousel_index(root, root + 2, 2, 3), Some(0));
+        assert_eq!(carousel_index(root, root + 4, 0, 3), Some(1));
+        for stale in [1, root - 1, root, root + 6, root + PAGE_TAGS] {
+            assert_eq!(carousel_index(root, stale, 0, 3), None);
+        }
+        assert_eq!(carousel_index(root, root + 2, 0, 0), None);
+        assert_eq!(carousel_index(root, root + 2, 2, 2), None);
+    }
+
+    #[test]
+    fn carousel_shows_each_detail_only_once() {
+        let row = json!({"type": 2, "name": "Spotify", "details": "Song", "state": "Song"});
+        let mut activity = Activity::read(&row, NOW).unwrap();
+        assert_eq!(activity.subtitle(), "Song");
+        activity.state = Some("Artist".into());
+        assert_eq!(activity.subtitle(), "Song · Artist");
+        activity.details = Some(activity.name.clone());
+        assert_eq!(activity.subtitle(), "Artist");
     }
 
     #[test]

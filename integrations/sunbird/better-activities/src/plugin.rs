@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use crate::activity::{Activities, Activity, Kind as Category, Scope, icons};
+use crate::activity::{Activities, Activity, Kind as Category, PAGE_TAGS, Scope, carousel_index, icons};
 use crate::blocked::{Blocked, Withheld, canonical_id, decode_rows};
 use crate::foreground::{Foreground, Place, exact_guild};
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
@@ -13,7 +13,7 @@ use sunbird::plugin::{
     log::{Level, write},
     stores::{Cell, sql},
     ui::{
-        Action, Align, Choice, Component, Decorator, Glyph, GlyphArt, MenuAction,
+        Action, Align, Button, ButtonStyle, Choice, Component, Decorator, Glyph, GlyphArt, MenuAction,
         MenuTarget, Mounted, Node, Piece, Rendered, Space, Stack, Text, TextStyle,
         UiError, add_menu_action, current_place, decorate, open_page, toast,
     },
@@ -35,11 +35,24 @@ struct Options {
     special_first: bool,
     #[setting(key = "userPopout", title = "Proposer les détails dans le menu utilisateur", default = true)]
     user_popout: bool,
+    #[setting(key = "carousel", title = "Parcourir les activités en carrousel", description = "Désactive cette option pour afficher toutes les activités en liste.", default = true)]
+    carousel: bool,
+    #[setting(key = "removeGameActivityStatus", title = "Masquer les jeux dans les activités Midnightcord", default = false)]
+    hide_games: bool,
+}
+
+struct Carousel {
+    index: usize,
+    count: usize,
+    heading: Node,
+    subtitle: Node,
 }
 
 struct Page {
+    scope: Scope,
     user: u64,
     tag: u32,
+    carousel: Option<Carousel>,
     _mounted: Mounted,
 }
 
@@ -56,6 +69,8 @@ struct State {
     member_list: bool,
     special_first: bool,
     user_popout: bool,
+    carousel: bool,
+    hide_games: bool,
     offered: Option<(Scope, u64)>,
     page: Option<Page>,
     page_tag: u32,
@@ -80,6 +95,8 @@ impl State {
         self.member_list = options.member_list;
         self.special_first = options.special_first;
         self.user_popout = options.user_popout;
+        self.carousel = options.carousel;
+        self.hide_games = options.hide_games;
         self.redraw(None);
     }
 
@@ -121,7 +138,9 @@ impl State {
 
     fn visible(&self, scope: Scope, user: u64, now: u64) -> Vec<&Activity> {
         if !self.blocked.allows(scope, user, now) { return Vec::new(); }
-        self.activities.visible(scope, user, self.special_first, now)
+        let mut items = self.activities.visible(scope, user, self.special_first, now);
+        if self.hide_games { items.retain(|item| item.kind != Category::Game); }
+        items
     }
 
     fn relationship(&mut self, payload: &Payload) {
@@ -217,18 +236,42 @@ fn glyph(kind: Category) -> Glyph {
     Glyph { art: GlyphArt::Svg(svg), color: Some(color), uri: None }
 }
 
-fn details(tag: u32, items: &[&Activity]) -> Result<Mounted, UiError> {
+fn line(value: String, style: TextStyle) -> Component {
+    Component::Text(Text { value, style, color: None })
+}
+
+fn heading(item: &Activity, index: usize, count: usize) -> Component {
+    line(format!("{} / {} · {}", index + 1, count, item.title()), TextStyle::Label)
+}
+
+fn details(scope: Scope, user: u64, tag: u32, items: &[&Activity], carousel: bool) -> Result<Page, UiError> {
     let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
-    let line = |value, style| Node::create(0, &Component::Text(Text { value, style, color: None }));
-    for item in items {
-        root.insert(&line(item.title(), TextStyle::Label)?, None);
-        let mut extra = Vec::new();
-        for field in [item.details.as_deref(), item.state.as_deref()].into_iter().flatten() {
-            if field != item.name && !extra.contains(&field) { extra.push(field); }
+    let carousel = if carousel && items.len() > 1 {
+        let count = items.len();
+        let heading = Node::create(0, &heading(items[0], 0, count))?;
+        let subtitle = Node::create(0, &line(items[0].subtitle(), TextStyle::Body))?;
+        root.insert(&heading, None);
+        root.insert(&subtitle, None);
+        let controls = Node::create(0, &Component::Row(Stack { gap: Space::Xs, align: Align::Center, wrap: true }))?;
+        let button = |offset, label| Node::create(tag + offset, &Component::Button(Button {
+            label, icon: None, style: ButtonStyle::Secondary, active: false, disabled: false,
+        }));
+        controls.insert(&button(1, "Précédente".into())?, None);
+        for i in 0..count {
+            controls.insert(&button(3 + i as u32, (i + 1).to_string())?, None);
         }
-        if !extra.is_empty() { root.insert(&line(extra.join(" · "), TextStyle::Body)?, None); }
-    }
-    open_page("Activités en cours", &root)
+        controls.insert(&button(2, "Suivante".into())?, None);
+        root.insert(&controls, None);
+        Some(Carousel { index: 0, count, heading, subtitle })
+    } else {
+        for item in items {
+            root.insert(&Node::create(0, &line(item.title(), TextStyle::Label))?, None);
+            let extra = item.subtitle();
+            if !extra.is_empty() { root.insert(&Node::create(0, &line(extra, TextStyle::Body))?, None); }
+        }
+        None
+    };
+    Ok(Page { user, tag, scope, carousel, _mounted: open_page("Activités en cours", &root)? })
 }
 
 struct MidnightcordBetterActivities;
@@ -325,23 +368,37 @@ impl Plugin for MidnightcordBetterActivities {
             let Some((scope, offered)) = state.offered.take() else { return };
             let now = host::now();
             if !state.user_popout || offered != user || state.current(now) != Some(scope) { return; }
-            let Some(tag) = state.page_tag.checked_add(1) else { return };
-            state.page_tag = tag;
+            let tag = state.page_tag.max(1);
+            let Some(next) = tag.checked_add(PAGE_TAGS) else { return };
+            state.page_tag = next;
             state.page = None;
             let items = state.visible(scope, user, now);
             if items.is_empty() { return; }
-            match details(tag, &items) {
-                Ok(mounted) => state.page = Some(Page { user, tag, _mounted: mounted }),
+            match details(scope, user, tag, &items, state.carousel) {
+                Ok(page) => state.page = Some(page),
                 Err(_) => toast("Impossible d’afficher les activités."),
             }
         });
     }
 
     async fn ui_event(tag: u32, event: UiEvent, _place: sunbird::plugin::types::Place) {
-        if matches!(event, UiEvent::Dismissed) {
-            STATE.with_borrow_mut(|state| {
-                if state.page.as_ref().is_some_and(|page| page.tag == tag) { state.page = None; }
-            });
-        }
+        STATE.with_borrow_mut(|state| {
+            let Some(mut page) = state.page.take() else { return };
+            if matches!(event, UiEvent::Dismissed) && page.tag == tag { return; }
+            if let Some(view) = page.carousel.as_mut()
+                && matches!(event, UiEvent::Press)
+                && let Some(index) = carousel_index(page.tag, tag, view.index, view.count)
+            {
+                let now = host::now();
+                if state.current(now) != Some(page.scope) || !state.user_popout { return; }
+                let items = state.visible(page.scope, page.user, now);
+                if items.len() != view.count { return; }
+                if view.heading.update(&heading(items[index], index, view.count)).is_err()
+                    || view.subtitle.update(&line(items[index].subtitle(), TextStyle::Body)).is_err()
+                { return; }
+                view.index = index;
+            }
+            state.page = Some(page);
+        });
     }
 }
