@@ -19,7 +19,7 @@ const first = BigInt("823456789012345678");
 
 function fixture(t, defaults = {}, allowAlert, navigation) {
     const db = new DatabaseSync(":memory:");
-    for (const table of ["meta", "channels", "messages", "relationships", "guilds", "members"]) {
+    for (const table of ["meta", "channels", "messages", "relationships", "guilds", "members", "user_guild_settings"]) {
         db.exec("CREATE TABLE " + table + " (k TEXT PRIMARY KEY, v TEXT)");
     }
     t.after(() => db.close());
@@ -89,6 +89,11 @@ function fixture(t, defaults = {}, allowAlert, navigation) {
         holdResult(promise) { resultGate = promise; },
         example() { schema.toastNotificationsExample.onPress(); },
         owner(id) { setRow("meta", "me", { id }); },
+        notifications(level, extra = {}) {
+            setRow("user_guild_settings", guild.padStart(20, "0"), {
+                guild_id: guild, message_notifications: level, ...extra
+            });
+        },
         channel(id, type, guildId = null, extra = {}) {
             setRow("channels", logCacheKey(guildId ?? "0", id), { id, type, guild_id: guildId, ...extra });
         },
@@ -364,6 +369,86 @@ test("uses verified friendships or selected guild channels, filters ignored auth
     f.set("toastNotificationsIgnoreUsers", peer);
     await f.push(f.message(4, room, guild));
     assert.equal(f.notices.length, 2);
+});
+
+test("follows guild, category and channel levels and verifies direct mentions in the cached message", async t => {
+    const f = fixture(t, { friendServerNotifications: false });
+    f.set("toastNotificationsEnabled", true);
+    f.channel(room, 0, guild, { parent_id: group });
+    f.notifications(0);
+    await f.push(f.message(1, room, guild));
+    assert.equal(f.notices.length, 1);
+    f.notifications(2);
+    await f.push(f.message(2, room, guild, { mentions: [{ id: me }] }));
+    assert.equal(f.notices.length, 1);
+    f.notifications(0, { channel_overrides: [
+        { channel_id: group, message_notifications: 1 }, { channel_id: room, message_notifications: 3 }
+    ] });
+    await f.push({ ...f.message(3, room, guild, { content: "<@" + me + ">" }), mentions: [{ id: me }] });
+    await f.push(f.message(4, room, guild, { mentions: [{ id: other }] }));
+    assert.equal(f.notices.length, 1);
+    await f.push(f.message(5, room, guild, { mentions: [{ id: me }] }));
+    assert.equal(f.notices.length, 2);
+    f.notifications(2, { channel_overrides: { [group]: { message_notifications: 2 }, [room]: { message_notifications: 0 } } });
+    await f.push(f.message(6, room, guild));
+    assert.equal(f.notices.length, 3);
+    assert.ok(f.queries.every(({ rows }) => rows.every(row => row.body == null && row.author == null)));
+});
+
+test("mutes at any level block notices until expiry, with Classic channel and friend exceptions", async t => {
+    const f = fixture(t);
+    f.set("toastNotificationsEnabled", true);
+    f.channel(room, 0, guild, { parent_id: group });
+    for (const policy of [
+        { muted: true },
+        { channel_overrides: [{ channel_id: group, muted: true, mute_config: { end_time: "invalid" } }] },
+        { channel_overrides: [{ channel_id: room, muted: true, mute_config: { end_time: "2099-01-01T00:00:00Z" } }] }
+    ]) {
+        f.notifications(0, policy);
+        await f.push(f.message(1, room, guild));
+        assert.equal(f.notices.length, 0);
+    }
+    f.notifications(0, { muted: true, mute_config: { end_time: "2001-01-01T00:00:00Z" } });
+    await f.push(f.message(1, room, guild));
+    assert.equal(f.notices.length, 1);
+    f.notifications(2, { muted: true });
+    f.befriend(peer);
+    await f.push(f.message(2, room, guild));
+    f.set("toastNotificationsFriends", false);
+    f.set("toastNotificationsChannels", room);
+    await f.push(f.message(3, room, guild));
+    assert.equal(f.notices.length, 3);
+});
+
+test("rejects foreign, missing, ambiguous or stale notification rules before reading a preview", async t => {
+    const f = fixture(t, { friendServerNotifications: false });
+    f.set("toastNotificationsEnabled", true);
+    f.set("toastNotificationsPreview", true);
+    f.channel(room, 0, guild);
+    const event = f.message(1, room, guild);
+    await f.push(event);
+    for (const policy of [
+        { guild_id: other }, { user_id: other }, { message_notifications: "0" },
+        { channel_overrides: { [room]: { channel_id: other, muted: true } } },
+        { channel_overrides: [{ channel_id: room, guild_id: other, message_notifications: 0 }] },
+        { channel_overrides: [{ channel_id: room }, { channel_id: room }] }
+    ]) {
+        f.notifications(0, policy);
+        await f.push(event);
+    }
+    f.notifications(0);
+    f.owner(other);
+    await f.push(event);
+    f.owner(me);
+    const gate = Promise.withResolvers();
+    f.holdResult(gate.promise);
+    f.receive(event);
+    await f.flush();
+    f.switchTo(other);
+    gate.resolve();
+    await f.flush();
+    assert.equal(f.notices.length, 0);
+    assert.ok(f.queries.every(({ rows }) => rows.every(row => !Object.hasOwn(row, "body"))));
 });
 
 test("reads only exact eligible cache rows, with optional text that masks secrets, links and spoilers", async t => {

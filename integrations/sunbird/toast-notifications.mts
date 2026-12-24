@@ -57,7 +57,8 @@ type StreamState = {
     isStreaming(account: string): boolean;
     onStreamerChange(handler: () => void): () => void;
 };
-type CacheRead = { preview?: boolean; location?: boolean; navigation?: boolean; reply?: boolean; };
+type CacheRead = { preview?: boolean; location?: boolean; navigation?: boolean; reply?: boolean; mentionsOnly?: boolean; };
+type NotificationRule = { priority: unknown; level: unknown; muted: unknown; };
 
 interface Host {
     settings: { define(schema: { [K in keyof Settings]: Settings[K] extends number ? NumberSetting : Setting<Settings[K]> } & {
@@ -67,6 +68,7 @@ interface Host {
     hook?<T>(signal: unknown, handler: { after(payload: T, ok: boolean): void; }): void;
     on?(signal: unknown, handler: (message: Incoming) => void): void;
     stores?: MessageLogStores;
+    discord?: { foregroundUser?(): string | null; };
     sleep?(milliseconds: number): Promise<void>;
     onAccountSwitch?(handler: (accountId: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
@@ -153,7 +155,52 @@ const replyTitle = `,
             AND (JSON_EXTRACT(message.doc, '$.referenced_message.flags') & ${nonVisibleLogMessageFlags}) = 0))
         AND LENGTH(${replyName}) BETWEEN 1 AND 100 THEN ${replyName} END AS replyAuthor`;
 
-const readExactMessage = (includeLocation: boolean, navigation = false, reply = false) => `,
+// Explicit channels and friends have precedence in Classic. For everyone else,
+// project only matching rules from the active account, never the whole settings row.
+const notificationRules = verifiedLogChannel + `,
+preferences AS (
+    SELECT ${logCacheDocument} AS doc FROM user_guild_settings
+    WHERE k = SUBSTR('00000000000000000000' || ?4, -20)
+), matched AS (
+    SELECT preferences.doc AS doc, JSON_EXTRACT(channel.doc, '$.parent_id') AS parent
+    FROM scope CROSS JOIN channel CROSS JOIN preferences
+    WHERE ${guildChannelLocation} AND JSON_EXTRACT(preferences.doc, '$.guild_id') = ?4
+        AND COALESCE(JSON_EXTRACT(preferences.doc, '$.user_id'), ?1) = ?1
+        AND COALESCE(JSON_TYPE(preferences.doc, '$.channel_overrides'), 'null') IN ('null', 'array', 'object')
+        AND COALESCE(JSON_TYPE(channel.doc, '$.parent_id'), 'null') IN ('null', 'text')
+        AND NOT EXISTS (
+            SELECT 1 FROM JSON_EACH(preferences.doc, '$.channel_overrides') AS entry
+            WHERE entry.type NOT IN ('object', 'null')
+                OR (entry.type = 'object' AND (
+                    (TYPEOF(entry.key) = 'integer' AND JSON_TYPE(entry.value, '$.channel_id') IS NOT 'text')
+                    OR (TYPEOF(entry.key) = 'text' AND COALESCE(JSON_EXTRACT(entry.value, '$.channel_id'), entry.key) <> entry.key)
+                    OR COALESCE(JSON_EXTRACT(entry.value, '$.guild_id'), ?4) <> ?4
+                ))
+        )
+), rules AS (
+    SELECT 0 AS priority, doc FROM matched
+    UNION ALL
+    SELECT CASE WHEN COALESCE(JSON_EXTRACT(entry.value, '$.channel_id'), entry.key) = ?3 THEN 2 ELSE 1 END,
+        entry.value
+    FROM matched, JSON_EACH(matched.doc, '$.channel_overrides') AS entry
+    WHERE entry.type = 'object' AND COALESCE(JSON_EXTRACT(entry.value, '$.channel_id'), entry.key) IN (?3, matched.parent)
+)
+SELECT priority,
+    CASE WHEN JSON_TYPE(doc, '$.message_notifications') IS NULL THEN 3
+         WHEN JSON_TYPE(doc, '$.message_notifications') = 'integer' THEN JSON_EXTRACT(doc, '$.message_notifications') END AS level,
+    CASE WHEN COALESCE(JSON_TYPE(doc, '$.muted'), 'false') = 'false' THEN 0
+         WHEN JSON_TYPE(doc, '$.muted') = 'true' AND JSON_TYPE(doc, '$.mute_config.end_time') = 'text'
+            AND JULIANDAY(JSON_EXTRACT(doc, '$.mute_config.end_time')) <= JULIANDAY('now') THEN 0
+         ELSE 1 END AS muted
+FROM rules ORDER BY priority DESC LIMIT 4`;
+
+const directMention = `AND EXISTS (
+    SELECT 1 FROM JSON_EACH(CASE WHEN JSON_TYPE(message.doc, '$.mentions') = 'array'
+        AND JSON_ARRAY_LENGTH(message.doc, '$.mentions') <= 100 THEN JSON_EXTRACT(message.doc, '$.mentions') END) AS mention
+    WHERE JSON_EXTRACT(CASE WHEN mention.type = 'object' THEN mention.value END, '$.id') = ?1
+)`;
+
+const readExactMessage = (includeLocation: boolean, navigation = false, reply = false, mentionsOnly = false) => `,
 message AS (SELECT ${logCacheDocument} AS doc FROM messages WHERE k = ?5)
 SELECT JSON_EXTRACT(channel.doc, '$.type') AS type,
     CASE WHEN ?8 = 'preview' AND LENGTH(${authorName}) <= 200 THEN ${authorName} END AS author,
@@ -170,6 +217,7 @@ WHERE JSON_EXTRACT(message.doc, '$.id') = ?6 AND JSON_EXTRACT(message.doc, '$.au
     AND COALESCE(JSON_TYPE(channel.doc, '$.is_spam'), 'false') = 'false'
     AND COALESCE(JSON_TYPE(channel.doc, '$.muted'), 'false') = 'false'
     ${navigation ? verifiedNavigationChannel : ""}
+    ${mentionsOnly ? directMention : ""}
     AND (JSON_TYPE(message.doc, '$.flags') IS NULL OR (JSON_TYPE(message.doc, '$.flags') = 'integer'
         AND JSON_EXTRACT(message.doc, '$.flags') BETWEEN 0 AND 4294967295 AND (JSON_EXTRACT(message.doc, '$.flags') & ${hiddenOrSilent}) = 0))
 LIMIT 1`;
@@ -270,7 +318,8 @@ export function registerToastNotifications(
         if (!active) return;
         try {
             const { currentUserId, channelId, guildId } = where();
-            if (isSnowflake(currentUserId) && (selectedAccount === undefined || selectedAccount === currentUserId)) {
+            if (isSnowflake(currentUserId) && (selectedAccount === undefined || selectedAccount === currentUserId)
+                && (!host.discord?.foregroundUser || host.discord.foregroundUser() === currentUserId)) {
                 return { currentUserId, channelId, guildId };
             }
         } catch { }
@@ -342,21 +391,37 @@ export function registerToastNotifications(
         } catch { }
     }
 
-    async function readCached(scope: MessageLogPlace, id: string, author: string, { preview, location, navigation, reply }: CacheRead) {
+    async function notificationLevel(scope: MessageLogPlace) {
+        const args = logScopeArgs(scope);
+        if (!args) return;
+        const rules = await sql<NotificationRule>(notificationRules, ...args);
+        if (!rules.length || rules.length > 3 || rules.at(-1)?.priority !== 0) return;
+        let previous = 3;
+        let level = 3;
+        for (const rule of rules) {
+            if (rule.muted !== 0 || typeof rule.priority !== "number" || ![0, 1, 2].includes(rule.priority)
+                || rule.priority >= previous || typeof rule.level !== "number" || ![0, 1, 2, 3].includes(rule.level)) return;
+            previous = rule.priority;
+            if (level === 3) level = rule.level;
+        }
+        return level;
+    }
+
+    async function readCached(scope: MessageLogPlace, id: string, author: string, { preview, location, navigation, reply, mentionsOnly }: CacheRead) {
         const args = logScopeArgs(scope, true);
         if (!args) return;
         const parameters = [...args, logCacheKey(scope.channelId, id), id, author, preview ? "preview" : ""];
         const channelScope = scope.guildId === null ? verifiedPrivateLogChannel : verifiedLogChannel;
         if (location && scope.guildId !== null) {
             try {
-                const rows = await sql<Cached>(channelScope + readExactMessage(true, false, reply), ...parameters,
+                const rows = await sql<Cached>(channelScope + readExactMessage(true, false, reply, mentionsOnly), ...parameters,
                     scope.guildId.padStart(20, "0"), logCacheKey(scope.guildId, scope.accountId));
                 return rows.length === 1 ? rows[0] : undefined;
             } catch {
                 // Older caches can still provide the original banner without location metadata.
             }
         }
-        const rows = await sql<Cached>(channelScope + readExactMessage(false, navigation, reply), ...parameters);
+        const rows = await sql<Cached>(channelScope + readExactMessage(false, navigation, reply, mentionsOnly), ...parameters);
         if (rows.length === 1) return rows[0];
     }
 
@@ -372,7 +437,7 @@ export function registerToastNotifications(
         if (!owner || owner === authorId || !ignored || ignored.has(authorId) || !channels || paused(owner)) return;
         const guildMatch = guild != null && channels.has(channel);
         const friends = guild != null && settings.toastNotificationsFriends === true;
-        if (guild == null ? !settings.toastNotificationsDirect && !settings.toastNotificationsGroups : !guildMatch && !friends) return;
+        if (guild == null && !settings.toastNotificationsDirect && !settings.toastNotificationsGroups) return;
 
         const key = owner + ":" + id;
         if (recent.has(key) || pending.has(key) || pending.size >= maxPending) return;
@@ -383,12 +448,17 @@ export function registerToastNotifications(
             && settings.toastNotificationsEnabled === true && foreground(channel) === owner && !paused(owner);
         const include = settings.toastNotificationsPreview === true;
         const includeLocation = include && guild != null && settings.toastNotificationsContextTitle === true;
-        const options = { preview: include, location: includeLocation, reply: include && type === 19 && settings.toastNotificationsReplyTitle === true };
+        const options: CacheRead = { preview: include, location: includeLocation, reply: include && type === 19 && settings.toastNotificationsReplyTitle === true };
         const scope = { accountId: owner, guildId: guild ?? null, channelId: channel };
         try {
-            if (friends && !guildMatch) {
-                const approved = await readCachedFriends({ sql }, owner, [authorId]);
-                if (!current() || !approved.has(authorId)) return;
+            if (guild != null && !guildMatch) {
+                const friend = friends && (await readCachedFriends({ sql }, owner, [authorId])).has(authorId);
+                if (!current()) return;
+                if (!friend) {
+                    const level = await notificationLevel(scope);
+                    if (!current() || (level !== 0 && level !== 1)) return;
+                    options.mentionsOnly = level === 1;
+                }
             }
             let message = await readCached(scope, id, authorId, options);
             if (!message && current()) {
@@ -449,5 +519,5 @@ export function registerToastNotifications(
     });
     host.onUnload(() => { active = false; unsubscribe?.(); invalidate(); recent.clear(); });
     try { host.on(messageCreate, message => { void receive(message); }); } catch { return; }
-    return { title: "ToastNotifications", description: "Affiche des bannières réglables pour les DM et les salons sélectionnés." };
+    return { title: "ToastNotifications", description: "Affiche les MP et les notifications des serveurs selon les réglages Discord, avec des exceptions pour les amis et salons choisis." };
 }
