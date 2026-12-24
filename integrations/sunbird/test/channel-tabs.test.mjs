@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 
 import { registerChannelTabs } from "../channel-tabs.mts";
+import { cleanChannelName } from "../clean-channel-name.mts";
 
 const account = "123456789012345679";
 const secondAccount = "223456789012345679";
@@ -17,7 +18,7 @@ const third = "723456789012345679";
 const direct = "823456789012345679";
 const key = (server, channel) => (server ?? "0").padStart(20, "0") + ":" + channel.padStart(20, "0");
 
-function fixture(t, preferences = {}, storage = new Map(), nativeInput = false) {
+function fixture(t, preferences = {}, storage = new Map(), nativeInput = false, formatName) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE guilds(k TEXT PRIMARY KEY, v BLOB);");
@@ -89,7 +90,7 @@ function fixture(t, preferences = {}, storage = new Map(), nativeInput = false) 
         },
         onAccountSwitch(handler) { switched = handler; },
         onUnload(handler) { unload = handler; }
-    }, preferences);
+    }, preferences, formatName);
     plugin.refresh();
     const page = () => pages.at(-1);
     const selectButton = (label, title) => page()?.sections
@@ -122,6 +123,15 @@ function fixture(t, preferences = {}, storage = new Map(), nativeInput = false) 
         stop() { unload(); assert.equal(removedMenu, true); }
     };
 }
+
+test("clean channel labels keep the identity of the saved tab", async t => {
+    const f = fixture(t, { enabled: true }, new Map(), false, cleanChannelName);
+    f.channel(first, "💬│ᴀᴄᴄᴜᴇɪʟ");
+    await f.openFromSettings();
+    await f.press("Ajouter le salon ouvert");
+    assert.ok(f.selectButton("Gérer", "#accueil · salon actif"));
+    assert.deepEqual(f.tabs, [{ id: first, guild, pinned: false }]);
+});
 
 test("opens an opt-in native tabs panel from settings, Backpack and the toolbar", async t => {
     const f = fixture(t);

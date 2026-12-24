@@ -18,6 +18,7 @@ import { registerBetterSessions } from "./better-sessions.mts";
 import { registerBiggerStreamPreview } from "./bigger-stream-preview.mts";
 import { registerChannelBadges } from "./channel-badges.mts";
 import { registerChannelTabs } from "./channel-tabs.mts";
+import { registerCleanChannelName } from "./clean-channel-name.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerCustomUserColors } from "./custom-user-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
@@ -164,6 +165,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const quietHours = registerQuietHoursAlerts(host, undefined, { quietDigest: preferences.QuietHours?.quietDigest });
     const smartPing = registerSmartPingFilters(host, preferences.SmartPingFilters);
     const onePing = registerOnePingPerDm(host, preferences.OnePingPerDM);
+    const channelNames = registerCleanChannelName(host, preferences.CleanChannelName);
     const suppressAlert = onePing ? async (scope, message, author) =>
         await smartPing?.suppressAlert(scope, message, author) || onePing.suppress(scope, message, author) : smartPing?.suppressAlert;
     const messageNotificationsHost = privacyShield ? { ...host, ui: privacyShield.ui } : host;
@@ -184,7 +186,8 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerBetterSessions(host, preferences.BetterSessions), "betterSessionsEnabled"],
         [registerBiggerStreamPreview(host, preferences.BiggerStreamPreview), "biggerStreamPreviewEnabled"],
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
-        [registerChannelTabs(host, preferences.ChannelTabs), "channelTabsEnabled"],
+        [registerChannelTabs(host, preferences.ChannelTabs, channelNames.format), "channelTabsEnabled"],
+        [channelNames.module, "cleanChannelNameEnabled"],
         [registerClickableRoles(host, preferences.ClickableRoles), "clickableRolesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerCustomUserColors(withMessage(host, "customUserColorsEnabled", "header"), preferences.CustomUserColors), "customUserColorsEnabled"],
@@ -309,7 +312,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerUserMessagesPronouns(withMessage(host, "userMessagesPronounsEnabled", "header"),
             preferences.UserMessagesPronouns), "userMessagesPronounsEnabled"],
         [registerVcNarrator(host, vcNarratorLibrary, preferences.VcNarratorCustom)],
-        [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch), "voiceChannelSearchEnabled"],
+        [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch, channelNames.format), "voiceChannelSearchEnabled"],
         [registerVoiceJoinMessages(host, preferences.VoiceJoinMessages), "voiceJoinMessagesEnabled"],
         [registerVoiceChatUtilities(host, preferences.VoiceChatUtilities), "voiceChatUtilitiesEnabled"],
         [registerVoiceDictation(host, voiceDictationLibrary, preferences.VoiceDictation), "voiceDictationEnabled"],

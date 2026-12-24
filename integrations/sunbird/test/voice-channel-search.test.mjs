@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 
 import { registerVoiceChannelSearch } from "../voice-channel-search.mts";
+import { cleanChannelName, registerCleanChannelName } from "../clean-channel-name.mts";
 
 const account = "123456789012345679";
 const foreignAccount = "223456789012345679";
@@ -20,7 +21,32 @@ const synthetic = "1234567890123456789";
 const mislabeled = "2234567890123456789";
 const freshKey = (guild, id) => guild.padStart(20, "0") + ":" + id.padStart(20, "0");
 
-function fixture(t, { enabled = true, nativeProof = true, hasHeader = true } = {}) {
+test("formats decorated names on demand and keeps a name composed only of emoji", () => {
+    const settings = { cleanChannelNameEnabled: false };
+    const module = registerCleanChannelName({ settings: { define: () => settings } });
+    assert.equal(module.format("💬│ʟᴀʙᴏ", 0), "💬│ʟᴀʙᴏ");
+    settings.cleanChannelNameEnabled = true;
+    assert.equal(module.format("💬│ʟᴀʙᴏ", 0), "labo");
+    assert.equal(module.format("Équipe👩🏿‍💻│études", 2), "Équipe études");
+    assert.equal(module.format("会議│資料", 0), "会議-資料");
+    assert.equal(module.format("🇫🇷", 0), "🇫🇷");
+});
+
+test("voice search accepts both forms of the name and disambiguates simplified labels", async t => {
+    const f = fixture(t, { formatName: cleanChannelName });
+    f.put(voice, "💬│ʟᴀʙᴏ");
+    f.put(unobserved, "🎨│ʟᴀʙᴏ");
+    f.header.onPress();
+    f.draw(voice);
+    f.draw(unobserved);
+    await f.wake();
+    f.input().onSubmit("labo");
+    assert.deepEqual(f.labels().sort(), [voice, unobserved].map(id => "labo · Vocal · " + id).sort());
+    f.input().onSubmit("🎨");
+    assert.deepEqual(f.labels(), ["labo · Vocal"]);
+});
+
+function fixture(t, { enabled = true, nativeProof = true, hasHeader = true, formatName } = {}) {
     const database = new DatabaseSync(":memory:");
     t.after(() => database.close());
     database.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB)");
@@ -85,7 +111,7 @@ function fixture(t, { enabled = true, nativeProof = true, hasHeader = true } = {
         sleep(ms) { return new Promise(resolve => timers.push({ ms, resolve })); },
         onUnload(fn) { unload = fn; },
         onAccountSwitch(fn) { switchAccount = fn; }
-    }, { enabled });
+    }, { enabled }, formatName);
     plugin?.refresh();
 
     function draw(id, actor = account) {

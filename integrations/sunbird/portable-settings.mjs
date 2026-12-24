@@ -43,6 +43,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     RecentDMSwitcher: "recentDmSwitcherEnabled",
     MessageNotifier: "messageNotifierEnabled",
     OnePingPerDM: "onePingPerDmEnabled",
+    CleanChannelName: "cleanChannelNameEnabled",
     MessagePeek: "messagePeekEnabled",
     PrivacyShield: "privacyShieldEnabled",
     RelationshipNotifier: "relationshipNotifierEnabled",

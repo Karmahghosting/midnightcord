@@ -2,6 +2,7 @@
 
 import { logCacheDocument, logCacheKey, type MessageLogScope, type MessageLogStores, sameLogScope } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
+import type { ChannelNameFormatter } from "./clean-channel-name.mts";
 
 type Button = { label: string; onPress(): void; };
 type Section =
@@ -114,7 +115,7 @@ async function findChannels(stores: MessageLogStores, scope: MessageLogScope, id
     return channels;
 }
 
-export function registerVoiceChannelSearch(host: Host, defaults: { enabled?: boolean; } = {}) {
+export function registerVoiceChannelSearch(host: Host, defaults: { enabled?: boolean; } = {}, formatName?: ChannelNameFormatter) {
     const { ui, stores } = host;
     if (host.platform !== "windows" || ui.supportsVisibleChannelDecorationContext !== true
         || ui.supportsRevocablePageInput !== true || ui.supportsRevocablePageOnClose !== true
@@ -223,10 +224,14 @@ export function registerVoiceChannelSearch(host: Host, defaults: { enabled?: boo
         selected.page = undefined;
         close(previous);
         const query = searchKey(selected.query).split(/\s+/u).filter(Boolean);
-        const matches = selected.channels.filter(({ searchName }) => query.every(term => searchName.includes(term)));
+        const channels = selected.channels.map(channel => {
+            const name = formatName?.(channel.name, channel.kind) ?? channel.name;
+            return { ...channel, name, displayKey: name === channel.name ? channel.searchName : searchKey(name) };
+        });
+        const matches = channels.filter(({ searchName, displayKey }) => query.every(term => searchName.includes(term) || displayKey.includes(term)));
         const names = new Map<string, number>();
-        for (const { searchName, kind } of matches) {
-            const key = kind + searchName;
+        for (const { displayKey, kind } of matches) {
+            const key = kind + displayKey;
             names.set(key, (names.get(key) ?? 0) + 1);
         }
         let panel: Page | undefined;
@@ -243,9 +248,9 @@ export function registerVoiceChannelSearch(host: Host, defaults: { enabled?: boo
                 : selected.query ? "Aucun salon affiché ne correspond à cette recherche."
                     : "Aucun salon vocal relevé dans la liste de Discord. Affiche les salons souhaités et relance la recherche." }
         ];
-        for (const { id, name, searchName, kind } of matches.slice(offset, offset + pageSize)) {
+        for (const { id, name, displayKey, kind } of matches.slice(offset, offset + pageSize)) {
             const location = kind === 2 ? "Vocal" : "Conférence";
-            const duplicate = names.get(kind + searchName) !== 1 ? ` · ${id}` : "";
+            const duplicate = names.get(kind + displayKey) !== 1 ? ` · ${id}` : "";
             sections.push({ type: "buttons", buttons: [{ label: `${name} · ${location}${duplicate}`, onPress() {
                 if (panel && canInteract()) void verifyAndOpen(selected, panel, id);
             } }] });

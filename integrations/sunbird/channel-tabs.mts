@@ -5,6 +5,7 @@
  */
 
 import { channelTabBookmarksLabel, createChannelTabBookmarks } from "./channel-tab-bookmarks.mts";
+import type { ChannelNameFormatter } from "./clean-channel-name.mts";
 import { logCacheDocument, logCacheKey } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -123,13 +124,13 @@ SELECT id AS owner, NULL AS id, NULL AS guild, NULL AS kind, NULL AS label FROM 
 UNION ALL SELECT NULL, id, guild, kind, CASE WHEN typeof(label) = 'text' AND LENGTH(label) <= 100 THEN label END FROM scoped`;
 }
 
-function channelLabel(row: Row, id: string) {
+function channelLabel(row: Row, id: string, format?: ChannelNameFormatter) {
     const name = typeof row.label === "string" && row.label.length <= 200 && !unsafeText.test(row.label) ? row.label.trim() : "";
-    if (name) return (row.guild ? "#" : "") + name;
+    if (name) return row.guild ? "#" + (typeof row.kind === "number" && format ? format(name, row.kind) : name) : name;
     return (row.kind === 1 ? "Message privé" : row.kind === 3 ? "Groupe privé" : "Salon") + " · " + id.slice(-6);
 }
 
-export function registerChannelTabs(host: Host, defaults: Preferences = {}) {
+export function registerChannelTabs(host: Host, defaults: Preferences = {}, formatName?: ChannelNameFormatter) {
     const { ui, stores, storage } = host;
     if (ui.supportsRevocablePageOnClose !== true || typeof ui.currentPlace !== "function" || typeof ui.openRevocablePage !== "function"
         || typeof ui.openUrl !== "function" || typeof stores?.sql !== "function" || typeof storage?.get !== "function"
@@ -233,7 +234,7 @@ export function registerChannelTabs(host: Host, defaults: Preferences = {}) {
         for (const row of rows.slice(1)) {
             const matched = channels.find(channel => row.id === channel.id && row.guild === channel.guild);
             if (!matched || row.owner !== null || typeof row.kind !== "number" || result.has(matched.id)) throw new Error();
-            result.set(matched.id, channelLabel(row, matched.id));
+            result.set(matched.id, channelLabel(row, matched.id, formatName));
         }
         return result;
     }

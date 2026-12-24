@@ -10,6 +10,7 @@ Le [suivi du portage](PORTAGE.md) détaille les plugins restant à intégrer, le
 
 ## Modules en test
 
+- **CleanChannelName** simplifie les noms décorés dans les onglets, les favoris de salons et la recherche vocale de Midnightcord. La recherche accepte aussi le nom d’origine.
 - **OnePingPerDM** filtre les bannières Midnightcord des MP à partir du dernier message marqué comme lu. Les réglages permettent de choisir les groupes ou les conversations individuelles et de laisser passer certaines mentions ou personnes. Le son natif de Discord reste à porter.
 
 - **GlobalBadges** ajoute **Voir les badges communautaires** au menu utilisateur quand le module est activé dans les réglages Midnightcord. Choisis parmi les 16 fournisseurs et règle la position de leur nom dans les libellés. Les préférences équivalentes de Classic sont importables. La consultation télécharge l’annuaire Equicord à la demande sans transmettre l’identifiant sélectionné. L’affichage des badges sur la fiche Discord reste à porter. [Annuaire Equicord](https://badges.equicord.org/)
