@@ -17,6 +17,8 @@ type Selection = Place & { userId: string; };
 type UserMenu = { target: string; id: string; userId?: string; currentUserId?: string | null; };
 type Directory = Record<string, unknown>;
 type Section = { type: "text"; text: string; };
+type Input = { type: "input"; label: string; maxLength: number; onSubmit(text: string): void; };
+type Action = { type: "button"; title: string; onPress(): void; };
 type Page = { revoke(): void; };
 type ProfileHandle = { (): void; update?(userId?: string): void; };
 type Profile = { userId?: string; currentUserId?: string | null; };
@@ -24,18 +26,22 @@ type Buttons = { type: "buttons"; buttons: { label: string; onPress(): void; }[]
 
 interface Host {
     discord?: { foregroundUser?(): string | null; };
-    settings: { define(schema: { globalBadgesEnabled: Switch; globalBadgesModStyle: Select; } & Record<ProviderSetting, Switch>): Settings; };
+    settings: { define(schema: {
+        globalBadgesEnabled: Switch; globalBadgesModStyle: Select; globalBadgesOpen: Action; globalBadgesReload: Action;
+    } & Record<ProviderSetting, Switch>): Settings; };
     fetch?(url: string, init: { method: "GET"; }): Promise<{ status: number; ok: boolean; text(): string; }>;
     sleep?(milliseconds: number): Promise<void>;
     ui: {
         currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
         supportsRevocablePageOnClose?: true;
+        supportsRevocablePageInput?: true;
+        addMemberDecoration?(options: { render(context: Profile): string | null; }): ProfileHandle;
         addProfileSection?(options: { title: string; render(context: Profile): string | null; }): ProfileHandle;
         addProfileTab?(options: { title: string; render(context: Profile): (Section | Buttons)[]; }): ProfileHandle;
         addMenuAction?(options: {
             target: "user"; label: string; visible(context: UserMenu): boolean; onPress(context: UserMenu): void;
         }): () => void;
-        openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
+        openRevocablePage?(options: { title: string; sections: (Section | Input)[]; onClose(): void; }): Page;
         toast?(text: string): void;
     };
     onAccountSwitch?(handler: (accountId: string | null) => void): void;
@@ -44,6 +50,8 @@ interface Host {
 
 const directoryUrl = "https://badges.equicord.org/users";
 const title = "Badges communautaires";
+const openLabel = "Voir mes badges communautaires";
+const reloadLabel = "Actualiser l’annuaire GlobalBadges";
 const unavailable = "Impossible de charger l’annuaire GlobalBadges.";
 const directoryLifetime = 30 * 60_000;
 const maxDirectoryLength = 8 * 1024 * 1024;
@@ -80,10 +88,8 @@ function badgeSections(directory: Directory, userId: string, selectedProviders: 
         const key = provider + ":" + tooltip;
         if (seen.has(key)) continue;
         seen.add(key);
-        if (badges.length < maxVisibleBadges) {
-            const text = style === "prefix" ? label + " - " + tooltip : style === "suffix" ? tooltip + " - " + label : tooltip;
-            badges.push({ type: "text", text });
-        }
+        const text = style === "prefix" ? label + " - " + tooltip : style === "suffix" ? tooltip + " - " + label : tooltip;
+        badges.push({ type: "text", text });
     }
     return badges;
 }
@@ -110,6 +116,8 @@ export function registerGlobalBadges(host: Host, defaults: Record<string, unknow
     let pending: Promise<Directory | undefined> | undefined;
     let profile: ProfileHandle | undefined;
     let tab: ProfileHandle | undefined;
+    let members: ProfileHandle | undefined;
+    let generation = 0;
 
     const settings = host.settings.define({
         globalBadgesEnabled: {
@@ -123,6 +131,8 @@ export function registerGlobalBadges(host: Host, defaults: Record<string, unknow
             type: "select", title: "Nom du fournisseur", default: globalBadgeModStyles.find(({ value }) => value === defaults.showModStyle)?.value ?? "none",
             options: Array.from(globalBadgeModStyles), onChange: refresh
         },
+        globalBadgesOpen: { type: "button", title: openLabel, onPress: browse },
+        globalBadgesReload: { type: "button", title: reloadLabel, onPress: reload },
         ...Object.fromEntries(globalBadgeProviders.map(({ label, key, option }) => [key, {
             type: "switch", title: "Afficher les badges de " + label, default: defaults[option] !== false, onChange: refresh
         } satisfies Switch]))
@@ -167,31 +177,55 @@ export function registerGlobalBadges(host: Host, defaults: Record<string, unknow
         }
     }
 
-    async function download() {
+    function redraw() {
+        for (const handle of [profile, tab, members]) {
+            try { handle?.update?.(); } catch { }
+        }
+    }
+
+    async function download(place: Place, epoch: number) {
+        const currentRequest = () => epoch === generation && foreground()?.accountId === place.accountId;
         const response = await fetch(directoryUrl, { method: "GET" });
-        if (!active || settings.globalBadgesEnabled !== true || response.status !== 200 || response.ok !== true) return;
+        if (!currentRequest() || response.status !== 200 || response.ok !== true) return;
         const directory = readDirectory(response.text());
-        if (!directory) return;
+        if (!directory || !currentRequest()) return;
         const ticket = {};
         cache = { directory, ticket, cachedAt: now() };
-        profile?.update?.();
-        tab?.update?.();
+        redraw();
         void sleep(directoryLifetime).then(() => {
             if (cache?.ticket === ticket) {
                 cache = undefined;
-                profile?.update?.();
-                tab?.update?.();
+                redraw();
             }
         }, () => {});
         return directory;
     }
 
-    function loadDirectory() {
+    function loadDirectory(place: Place, force = false) {
         const time = now();
-        if (cache && time >= cache.cachedAt && time - cache.cachedAt < directoryLifetime) return Promise.resolve(cache.directory);
-        cache = undefined;
-        pending ??= download().finally(() => { pending = undefined; });
+        if (!force && cache && time >= cache.cachedAt && time - cache.cachedAt < directoryLifetime) return Promise.resolve(cache.directory);
+        const epoch = generation;
+        pending ??= download(place, epoch).finally(() => { if (epoch === generation) pending = undefined; });
         return pending;
+    }
+
+    function reload() {
+        const place = foreground();
+        if (!place || pending) return;
+        if (!providers().size) return toast("Active au moins un fournisseur de badges.");
+        const epoch = generation;
+        void loadDirectory(place, true).catch(() => undefined).then(directory => {
+            if (epoch !== generation || foreground()?.accountId !== place.accountId) return;
+            toast(directory ? "Annuaire GlobalBadges actualisé." : unavailable);
+        });
+    }
+
+    function browse() {
+        const place = foreground();
+        if (!place) return;
+        revoke();
+        selected = { ...place, userId: place.accountId };
+        void show(selected, true);
     }
 
     function providers() {
@@ -207,50 +241,75 @@ export function registerGlobalBadges(host: Host, defaults: Record<string, unknow
         const age = cache && now() - cache.cachedAt;
         if (cache && age !== undefined && age >= 0 && age < directoryLifetime) {
             const rows = badgeSections(cache.directory, userId, selectedProviders, settings.globalBadgesModStyle);
-            return rows?.length ? rows : [];
+            return rows?.slice(0, maxVisibleBadges) ?? [];
         }
+        const epoch = generation;
         return [{ type: "buttons", buttons: [{ label: "Charger les badges communautaires", onPress() {
             const next = foreground();
-            if (next?.accountId !== place.accountId || next.channelId !== place.channelId || next.guildId !== place.guildId) return;
+            if (epoch !== generation || next?.accountId !== place.accountId || next.channelId !== place.channelId || next.guildId !== place.guildId) return;
             revoke();
             selected = { ...place, userId };
             void show(selected);
         } }] }];
     }
 
+    function badgeCount({ userId, currentUserId }: Profile) {
+        if (!cache || !isSnowflake(userId)) return null;
+        const age = now() - cache.cachedAt;
+        const place = foreground();
+        if (!place || !(age >= 0 && age < directoryLifetime) || (currentUserId != null && place.accountId !== currentUserId)) return null;
+        const count = badgeSections(cache.directory, userId, providers(), settings.globalBadgesModStyle)?.length;
+        return count ? count + (count === 1 ? " badge" : " badges") : null;
+    }
+
     function refresh() {
+        generation++;
+        pending = undefined;
         revoke();
         if (!active || settings.globalBadgesEnabled !== true) {
             profile?.();
             tab?.();
-            profile = tab = undefined;
+            members?.();
+            profile = tab = members = undefined;
             return;
         }
         profile ??= ui.addProfileSection?.({ title, render(ctx) {
             return profileRows(ctx).flatMap(row => row.type === "text" ? [row.text] : []).join(" · ") || null;
         } });
         tab ??= ui.addProfileTab?.({ title, render: profileRows });
-        profile?.update?.();
-        tab?.update?.();
+        try { members ??= ui.addMemberDecoration?.({ render: badgeCount }); } catch { }
+        redraw();
     }
 
-    async function show(selection: Selection) {
+    async function show(selection: Selection, fromSettings = false) {
         if (!current(selection)) return;
         try {
             const selectedProviders = providers();
-            const directory = selectedProviders.size ? await loadDirectory() : undefined;
+            const directory = selectedProviders.size ? await loadDirectory(selection) : undefined;
             if (!current(selection)) return;
             const badges = selectedProviders.size
                 ? directory && badgeSections(directory, selection.userId, selectedProviders, settings.globalBadgesModStyle) : [];
             if (!badges) {
-                if (cache?.directory === directory) cache = undefined;
+                if (cache?.directory === directory) { cache = undefined; redraw(); }
                 revoke();
                 toast(unavailable);
                 return;
             }
+            const sections: (Section | Input)[] = badges.length ? badges.slice(0, maxVisibleBadges)
+                : [{ type: "text", text: "Aucun badge communautaire trouvé pour cet utilisateur." }];
+            if (fromSettings && ui.supportsRevocablePageInput) sections.push({
+                type: "input", label: "Rechercher par identifiant Discord", maxLength: 20,
+                onSubmit(value) {
+                    if (!current(selection) || page !== view) return;
+                    const userId = typeof value === "string" && value.trim();
+                    if (!isSnowflake(userId)) return toast("Saisis un identifiant Discord valide.");
+                    revoke();
+                    selected = { ...selection, userId };
+                    void show(selected, true);
+                }
+            });
             const view = open({
-                title,
-                sections: badges.length ? badges : [{ type: "text", text: "Aucun badge communautaire trouvé pour cet utilisateur." }],
+                title, sections,
                 onClose() { if (selected === selection) revoke(); }
             });
             if (current(selection)) {
@@ -292,7 +351,8 @@ export function registerGlobalBadges(host: Host, defaults: Record<string, unknow
     return {
         title: "GlobalBadges",
         refresh,
-        description: "Consulte les badges communautaires depuis le menu utilisateur.",
+        description: "Charge l’annuaire à la demande et consulte les badges depuis les réglages ou le menu utilisateur.",
+        buttons: [{ label: openLabel, onPress: browse }, { label: reloadLabel, onPress: reload }],
         enabledSetting: "globalBadgesEnabled" as const
     };
 }

@@ -23,7 +23,7 @@ function fixture(defaults, overrides = {}) {
     let actor = account;
     let rawPlace = { currentUserId: account, channelId: channel, guildId: null };
     let menu;
-    const profile = {};
+    const profile = {}, redraws = [];
     let settings;
     let changeAccount;
     let dispose;
@@ -50,6 +50,11 @@ function fixture(defaults, overrides = {}) {
         ui: {
             currentPlace() { return rawPlace; },
             supportsRevocablePageOnClose: true,
+            supportsRevocablePageInput: true,
+            addMemberDecoration(spec) {
+                profile.members = spec;
+                return Object.assign(() => { delete profile.members; }, { update() { redraws.push(now); } });
+            },
             addMenuAction(spec) { menu = spec; return () => { removals++; }; },
             addProfileSection(spec) { profile.section = spec; return () => { delete profile.section; }; },
             addProfileTab(spec) { profile.tab = spec; return () => { delete profile.tab; }; },
@@ -74,7 +79,7 @@ function fixture(defaults, overrides = {}) {
     }
     return {
         module, values, pages, calls, notices, waits, context,
-        profile,
+        profile, settings, redraws,
         get removals() { return removals; },
         visible(...args) { return menu.visible(context(...args)); },
         async press(...args) { menu.onPress(context(...args)); await flush(); },
@@ -86,6 +91,104 @@ function fixture(defaults, overrides = {}) {
         unload() { dispose(); }
     };
 }
+
+test("Windows profile and list names show a local count from the explicitly loaded directory only", async () => {
+    const f = fixture({ enabled: true });
+    f.module.refresh();
+    const render = f.profile.members.render;
+    const ctx = { userId: alice };
+    assert.equal(render(ctx), null);
+    assert.deepEqual(f.calls, []);
+    f.respond(() => response({ [alice]: [
+        badge("nekocord", "Contributor"), badge("nekocord", "Contributor"), badge("badgevault", "Discord Staff"),
+        badge("discord", "Official"), badge("unknown.example", "Untrusted")
+    ] }));
+    f.settings.globalBadgesReload.onPress();
+    f.settings.globalBadgesReload.onPress();
+    await flush();
+    assert.deepEqual(f.calls, [[directory, { method: "GET" }]]);
+    assert.match(f.notices.at(-1), /actualisé/u);
+    assert.equal(render(ctx), "2 badges");
+    assert.equal(render({ ...ctx, currentUserId: secondAccount }), null);
+    assert.equal(render({ userId: bob }), null);
+    f.set("globalBadgesShowNekocord", false);
+    assert.equal(render(ctx), "1 badge");
+    const before = f.redraws.length;
+    f.advance(30 * 60_000);
+    f.waits[0].resolve();
+    await flush();
+    assert.equal(f.redraws.length, before + 1);
+    assert.equal(render(ctx), null);
+    assert.equal(f.calls.length, 1);
+    f.unload();
+    assert.equal(f.profile.members, undefined);
+});
+
+test("settings and Backpack look up the user's own badges and another exact ID without forwarding IDs", async () => {
+    const f = fixture({ enabled: true });
+    f.respond(() => response({ [account]: [badge("aero", "Mine")], [alice]: [badge("aliucord", "Alice")] }));
+    const [open, reload] = f.module.buttons;
+    assert.equal(open.onPress, f.settings.globalBadgesOpen.onPress);
+    assert.equal(reload.onPress, f.settings.globalBadgesReload.onPress);
+    open.onPress();
+    await flush();
+    const own = f.pages[0];
+    assert.equal(own.sections[0].text, "Mine");
+    const input = own.sections.at(-1);
+    assert.equal(input.type, "input");
+    input.onSubmit("../bad");
+    assert.equal(f.pages.length, 1);
+    input.onSubmit(alice);
+    await flush();
+    assert.equal(own.revoked, true);
+    assert.equal(f.pages.at(-1).sections[0].text, "Alice");
+    input.onSubmit(bob);
+    f.switchTo(secondAccount);
+    f.switchTo(account);
+    f.pages.at(-1).sections.at(-1).onSubmit(bob);
+    await flush();
+    assert.equal(f.pages.length, 2);
+    assert.deepEqual(f.calls, [[directory, { method: "GET" }]]);
+});
+
+test("manual reload updates names without waiting for expiry and ignores a late refresh after account change", async () => {
+    const f = fixture({ enabled: true });
+    f.module.refresh();
+    const ctx = { userId: alice };
+    const button = f.settings.globalBadgesReload;
+    await f.press();
+    assert.equal(f.profile.members.render(ctx), "1 badge");
+    f.respond(() => response({ [alice]: [badge("aero", "A"), badge("aero", "B")] }));
+    button.onPress();
+    await flush();
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.profile.members.render(ctx), "2 badges");
+    const waiting = Promise.withResolvers();
+    f.respond(() => waiting.promise);
+    button.onPress();
+    f.switchTo(secondAccount);
+    f.switchTo(account);
+    waiting.resolve(response({ [alice]: [badge("aero", "Stale")] }));
+    await flush();
+    assert.equal(f.profile.members.render(ctx), "2 badges");
+    assert.equal(f.notices.length, 1);
+});
+
+test("profile button snapshots are revoked across account round trips and disabled providers", async () => {
+    const f = fixture({ enabled: true });
+    f.module.refresh();
+    const stale = f.profile.tab.render({ userId: alice })[0].buttons[0];
+    f.switchTo(secondAccount);
+    f.switchTo(account);
+    stale.onPress();
+    await flush();
+    assert.deepEqual(f.calls, []);
+    for (const { key } of globalBadgeProviders) f.set(key, false);
+    f.settings.globalBadgesReload.onPress();
+    await flush();
+    assert.deepEqual(f.calls, []);
+    assert.match(f.notices.at(-1), /fournisseur/u);
+});
 
 test("the profile uses cached badges and the author action needs explicit foreground consent", async () => {
     const f = fixture({ enabled: true });
