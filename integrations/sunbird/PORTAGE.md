@@ -1,6 +1,6 @@
 # Suivi du portage de Midnightcord
 
-Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midnightcord/tree/5abb05f584dc040204e292dc0f0691016769b929/src) après le commit `658231d`. Le relevé compte une fois chaque nom de plugin de bureau, y compris les modules renommés pour Sunbird. Il exclut les modules internes et les cibles réservées au Web ou à Equibop.
+Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midnightcord/tree/5abb05f584dc040204e292dc0f0691016769b929/src) après le commit `6cf8202`. Le relevé compte une fois chaque nom de plugin de bureau, y compris les modules renommés pour Sunbird. Il exclut les modules internes et les cibles réservées au Web ou à Equibop.
 
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
@@ -14,9 +14,9 @@ Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont
 
 | Plugin Classic | Commit | Fonction et limite actuelle |
 | --- | --- | --- |
-| OnePingPerDM | [`5dd5e17`](https://github.com/Karmahghosting/midnightcord/commit/5dd5e170b5dca6e4efa205e56b560da34f4bf48d) | Grouper les alertes Midnightcord des MP non lus, avec exceptions par personne ou mention. Le son natif reste à porter. |
-| CleanChannelName | [`f4e3b7c`](https://github.com/Karmahghosting/midnightcord/commit/f4e3b7c7f95f5bb76351c6daaeaa17d964b08253) | Simplifier les noms dans les onglets, les favoris de salons et la recherche vocale de Midnightcord. La liste latérale de Discord reste à porter. |
-| NoDMWhileStreaming | [`658231d`](https://github.com/Karmahghosting/midnightcord/commit/658231d369994b7c1f1f9afecc0b656defcceecc) | Masquer les nouvelles alertes Midnightcord des MP et, au choix, des groupes pendant un partage observé sur le compte actif. La barre latérale, les notifications Discord et le mode Streamer manuel restent à porter. |
+| OnePingPerDM | [`c34f04e`](https://github.com/Karmahghosting/midnightcord/commit/c34f04e4f086c5d61928deda3ef876d455db5a58) | Une alerte par MP non lu, avec exceptions par personne ou mention. Le fork demande à Discord de traiter les suivants comme silencieux sur ce client. Vérifier le son et les bannières. Aucun son forcé pour les exceptions. |
+| CleanChannelName | [`9433515`](https://github.com/Karmahghosting/midnightcord/commit/9433515c9216400f3336b2322783a69c7ff45572) | Noms simplifiés dans les onglets, les favoris, la recherche vocale et les libellés de la barre latérale compatible. Le nom original reste accessible. Vérifier le rendu et le changement de serveur. |
+| NoDMWhileStreaming | [`78c56fd`](https://github.com/Karmahghosting/midnightcord/commit/78c56fd35d6c8ce2e84a8e53371910baba31da36) | Alertes des MP et, au choix, des groupes filtrées pendant le partage ou en mode manuel Midnightcord. Option séparée pour masquer la liste privée entière. Vérifier les lignes natives, le retour après partage et les alertes Discord. Le réglage manuel de Discord n’est pas observé. |
 
 ## Lot de 13 plugins
 
@@ -33,7 +33,7 @@ Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont
 | MentionAvatars | [`a15d693`](https://github.com/Karmahghosting/midnightcord/commit/a15d69389aa0b4b47e6fc718136c56174e7d661a) | Galerie au clic pour douze mentions au plus, avec avatars et icônes de rôle disponibles. Les images ne sont pas insérées dans le texte ou le composeur. |
 | UnlockedAvatarZoom | [`fbe68d6`](https://github.com/Karmahghosting/midnightcord/commit/fbe68d609058e1689967a2d35be38a9beff72888) | Recadrage local d’un PNG éligible dans Backpack et export carré, jusqu’à 16×. Le curseur Discord et le profil restent inchangés. |
 | DontRoundMyTimestamps | [`a1dc5e0`](https://github.com/Karmahghosting/midnightcord/commit/a1dc5e08ed1f2c859eebf7ca30f9d37034cc20fe) | Affiche sous le message jusqu’à trois balises relatives en unités complètes. Ne remplace pas l’horodatage natif. |
-| RPCEditor | [`7a2c85a`](https://github.com/Karmahghosting/midnightcord/commit/7a2c85ac249a3380b601dea93c63ecb3ca8dd43a) | Règle par application appliquée pour la session à toutes les prochaines présences du client, hors activités synchronisées et statuts personnalisés. Les images et les liens ne changent pas. |
+| RPCEditor | [`5e4e814`](https://github.com/Karmahghosting/midnightcord/commit/5e4e814decfe9ebda5dd21f2f74d4905e49e7e74) | Règle par application appliquée pour la session à toutes les prochaines présences du client, hors activités synchronisées et statuts personnalisés. Images masquables et légendes personnalisables. Le remplacement des images et des liens reste à porter. |
 | DoubleEmoji | [`c630ae4`](https://github.com/Karmahghosting/midnightcord/commit/c630ae41ddbb3d9256c3a67a45844bd294a89912) | Palette Unicode personnalisable dans le composeur. Les insertions successives la gardent ouverte. Le sélecteur natif et les émojis des serveurs restent à porter. |
 
 ## Lot précédent
@@ -63,16 +63,22 @@ Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont
 | VencordToolbox | [`d504c18`](https://github.com/Karmahghosting/midnightcord/commit/d504c18353cfd0588d90c5d59082e0da11e19e19) | Menu des actions rapides dans l’en-tête du salon. Les actions de l’ancien client qui dépendent d’Electron restent à adapter. |
 | BetterGifPicker | [`fba052f`](https://github.com/Karmahghosting/midnightcord/commit/fba052fb039ff13f490a6170e17db085cbb9f53c) | Ouvre les favoris par un raccourci et peut conserver le panneau après insertion. Le bouton GIF de Discord garde son onglet par défaut. |
 | SuperReactionTweaks | [`5e7c0ae`](https://github.com/Karmahghosting/midnightcord/commit/5e7c0ae57bbc63e04f549a8c198bc2815bfe0225) | Préférence Nitro par défaut avec partage Cloud autorisé. Le réglage du nombre d’animations simultanées manque. |
-| BlockKeywords | [`5e57fd4`](https://github.com/Karmahghosting/midnightcord/commit/5e57fd4e5954e5a779ea81a58cb3e89fe2764bfc) | Filtre local des textes et aperçus par mots ou expressions Rust. Les mises à jour sans auteur sont conservées. Il manque le testeur d’expressions du client classique. |
-| StickerBlocker | [`b7085ca`](https://github.com/Karmahghosting/midnightcord/commit/b7085caa9fd252eedeca554ba62c3f6ec4465829) | Masquage par identifiant dans les messages reçus et l’historique chargé. Il reste le menu contextuel et le déblocage direct. |
+| BlockKeywords | [`427f71b`](https://github.com/Karmahghosting/midnightcord/commit/427f71b1e1b79a9e1ab24b8995259d6a858b5d8b) | Filtre local des textes et aperçus par mots ou expressions Rust avec testeur dans les réglages. Les mises à jour sans auteur sont conservées. Vérifier le testeur dans le client. |
+| StickerBlocker | [`14ff1d3`](https://github.com/Karmahghosting/midnightcord/commit/14ff1d3124e2d7a5c1f55d544641cf180737ab96) | Masquage et déblocage depuis un message ou les réglages, au prochain chargement. Le sélecteur d’autocollants et les boutons directement dans le message restent à porter. Lottie est exclu du menu. |
 | ClientSideBlock | [`d53086b`](https://github.com/Karmahghosting/midnightcord/commit/d53086b9370cde5058387a0cddc863e3c5f66781) | Masquage par personne, avec exceptions par serveur. Les membres, les rôles et les salons vocaux restent à traiter. |
 | NoBlockedMessages | [`4b96609`](https://github.com/Karmahghosting/midnightcord/commit/4b966099c3a1a006544f271b2e1bcc07efb9cdbc) | Prend en compte les blocages et les comptes ignorés. Les notifications ne se règlent pas séparément. L’historique conserve un repère. |
 
 ## Points à valider sur le client
 
-- Vérifier les interrupteurs, le rangement de Backpack et la persistance des préférences sur Windows avec Discord Rust 2.0.101321. Utiliser un profil de test pour le paquet de développement.
+Le [fork Windows x64](https://github.com/Karmahghosting/sunbird/tree/3773e06507374bc94cec81b03f3fd056b52f74ed) fournit les fonctions natives supplémentaires. Le ZIP contient les plugins. L’hôte Sunbird doit être compilé séparément. Les essais QuickJS, SQLite et WASM utilisent des comptes fictifs. Ils ne valident ni le démarrage de Discord Rust 2.0.102170 ni le rendu des éléments. Les 12 plugins modifiés dans ce lot restent donc au suivi des portages partiels.
+
+- Tester un premier MP, un deuxième avant lecture, puis une mention autorisée. Vérifier séparément le son et la bannière. Réessayer après lecture.
+- Vérifier les salons décorés après chargement, renommage et désactivation. Contrôler que la recherche par nom d’origine fonctionne.
+- Tester le partage et le mode manuel avec des MP et des groupes. Vérifier le masquage et le rétablissement de la liste à la fin du partage, en changeant de compte et après désactivation.
+
+- Vérifier les interrupteurs, le rangement de Backpack et la persistance des préférences sur Windows avec Discord Rust 2.0.101321 et 2.0.102170. Utiliser un profil de test pour le paquet de développement.
 - Dans DesktopSuite, vérifier **Retrouver ce GIF dans le salon** sur un GIF reçu dont le lien exact figure dans les 100 derniers messages en cache. Windows ouvre le client associé au protocole `discord://`. Vérifier l’étoile sur le média, l’ajout manuel puis la comparaison. Les [dossiers locaux](README.md) fonctionnent indépendamment de l’étoile.
-- Dans [Teams GIF](https://github.com/Karmahghosting/midnightcord/commit/df6e57bbb7d691860018e584b02ca3f0b4596552), associer le compte Cloud puis autoriser l’import. Tester l’ajout individuel et automatique, le refus des doublons et l’arrêt. Le [fork Windows x64](https://github.com/Karmahghosting/sunbird/tree/ffaf4955e68ba8a74d41d8f4a7a4238fd4c56377) fournit l’[API d’écriture](https://github.com/Karmahghosting/sunbird/blob/ffaf4955e68ba8a74d41d8f4a7a4238fd4c56377/docs/gif-favorites.md). Le scénario QuickJS couvre l’ajout, la relecture et les changements de compte avec un transport simulé. Vérifier la persistance dans Discord après redémarrage.
+- Dans [Teams GIF](https://github.com/Karmahghosting/midnightcord/commit/df6e57bbb7d691860018e584b02ca3f0b4596552), associer le compte Cloud puis autoriser l’import. Tester l’ajout individuel et automatique, le refus des doublons et l’arrêt. Le [fork Windows x64](https://github.com/Karmahghosting/sunbird/tree/3773e06507374bc94cec81b03f3fd056b52f74ed) fournit l’[API d’écriture](https://github.com/Karmahghosting/sunbird/blob/3773e06507374bc94cec81b03f3fd056b52f74ed/docs/gif-favorites.md). Le scénario QuickJS couvre l’ajout, la relecture et les changements de compte avec un transport simulé. Vérifier la persistance dans Discord après redémarrage.
 - Pour le Cloud, le [test Windows](README.md#vérifier-la-synchro-windows-hors-de-discord) couvre association, fusion et deux relances avec l’API locale et une clé fictive. Refaire le scénario dans une session de test réelle, y compris une connexion tardive, la mise en pause et un changement de compte.
 
 ## Plugins à intégrer
@@ -264,7 +270,7 @@ Les quatre tableaux précédents détaillent 37 portages partiels. Les 32 autres
 - **BetterRoleContext** — Il manque la liste des membres et le menu depuis une pastille de rôle.
 - **BiggerStreamPreview** — L’aperçu au survol et l’accès depuis le menu du partage restent à porter.
 - **CopyEmojiMarkdown** — Copie depuis un message. Il manque le menu du sélecteur d’émojis.
-- **DynamicIslande** — Panneau Spotify et état des appels. Les commandes vocales et SoundCord restent à ajouter.
+- **DynamicIslande** ([`37846d2`](https://github.com/Karmahghosting/midnightcord/commit/37846d2cd7c3ef68a4312fff224d55a4956f67c1)) — Dans le panneau vocal développé, couper ou réactiver le micro et le son, ou quitter l’appel. SoundCord, la liste des participants et l’arrêt du partage restent à porter.
 - **EncryptedMessage** — Aperçu disponible. Il manque le chiffrement à l’envoi et celui des pièces jointes.
 - **ExpressionCloner** — Clonage depuis le message. Il reste à l’ajouter au sélecteur d’expressions.
 - **FastPing** — Insertion dans le brouillon. Il manque le double-clic dans le composeur.
@@ -276,17 +282,17 @@ Les quatre tableaux précédents détaillent 37 portages partiels. Les 32 autres
 - **ImageZoom** — Loupe accessible depuis un message. Il reste à l’intégrer dans la visionneuse Discord.
 - **MemberCount** — Le compteur dans la liste des membres reste à intégrer.
 - **MessagePeek** — Aperçu disponible hors de la liste des messages privés. Reste à l’y intégrer.
-- **NewGuildSettings** — Préférences appliquées à l’arrivée sur un serveur. Il manque le menu serveur et certaines options mobiles, vocales et de visibilité.
-- **NotificationTitle** — Une partie du titre des notifications est reprise par ToastNotifications.
+- **NewGuildSettings** ([`ee26f0e`](https://github.com/Karmahghosting/midnightcord/commit/ee26f0e1d7f12faebab988e73ca9db39883875f7)) — Le menu permet de réappliquer les préférences dans les deux minutes après une adhésion vérifiée. Les serveurs antérieurs et certaines options mobiles, vocales et de visibilité restent à couvrir.
+- **NotificationTitle** ([`fe12a6e`](https://github.com/Karmahghosting/midnightcord/commit/fe12a6e0c0d7d125887feab09c61c92f2749556c)) — Sur les bannières Midnightcord avec aperçu, options locales pour afficher le salon, le serveur et le destinataire des réponses vérifiées. Reste à intégrer aux titres de Discord et aux fils.
 - **ProfileSets** — Nom, bio et statut du profil global à compléter.
 - **QuickReply** — Modification au clavier et défilement vers le message à ajouter.
 - **RelationshipNotifier** — Suivi pendant la session. Rattrapage hors connexion et distinction des motifs de départ à compléter.
 - **ReviewDB** — Lecture des avis. Connexion, publication et votes à porter.
 - **RoleColorEverywhere** — Coloration du texte disponible. Les mentions, listes de membres, réactions et sondages restent à faire.
 - **Signature** — Dans la version WASM, insertion manuelle. L’ajout automatique à l’envoi reste à porter.
-- **SilentMessageToggle** — Préfixe silencieux disponible. Il manque le mode persistant et la remise à zéro après envoi.
-- **SmartPingFilters** — Filtrage des alertes Midnightcord. Les sons et badges Discord restent à intégrer.
-- **ToastNotifications** — Filtres liés au mode Streamer, au statut Discord et au niveau de notification du serveur à compléter.
+- **SilentMessageToggle** ([`6cf8202`](https://github.com/Karmahghosting/midnightcord/commit/6cf82020c29478b33d85863450294621e26662b1)) — Bouton dans le composeur et Backpack, trois modes de persistance et désactivation automatique après validation du texte. Vérifier la réinitialisation en changeant de salon puis en revenant sans envoyer de message.
+- **SmartPingFilters** ([`62b7cd9`](https://github.com/Karmahghosting/midnightcord/commit/62b7cd946a6be2145903d196fb2bc4df11ee7449)) — Filtres Midnightcord et demande de silence des mentions privées sur le fork. Les alertes natives des serveurs et le contrôle des badges restent à porter.
+- **ToastNotifications** ([`1459ea2`](https://github.com/Karmahghosting/midnightcord/commit/1459ea29cf9e4a0a9a3495393e1777970af0602d)) — Suspension des bannières pendant un partage, en mode Streamer Midnightcord et, sur demande, en statut Ne pas déranger observé. Les niveaux de notification du serveur restent à reprendre.
 - **UrlHighlighter** — Domaines affichés sous le message. La couleur directement dans le texte reste à intégrer.
 - **VcNarrator** — DLL Windows recompilée avec gestion des sessions. Les conférences restent à prendre en charge.
 - **VoiceChannelSearch** — Recherche et ouverture du salon. La connexion à l’appel depuis les résultats reste à porter.
