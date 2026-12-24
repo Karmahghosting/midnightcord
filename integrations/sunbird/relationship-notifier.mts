@@ -31,6 +31,7 @@ interface Host {
     sleep?(milliseconds: number): Promise<void>;
     gateway?: Partial<Record<"ready" | "relationshipAdd" | "relationshipUpdate" | "relationshipRemove" | "guildCreate" | "guildDelete" | "channelCreate" | "channelDelete", unknown>>;
     hook?(signal: unknown, callbacks: { after(payload: GatewayEvent, ok: boolean): void; }): void;
+    discord?: { onRequest?(filter: { method: "DELETE"; pathPrefix: string; }, handler: (request: { path: string; }) => void): () => void; };
     onAccountSwitch?(handler: (account: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
     ui: {
@@ -51,6 +52,12 @@ const maxNotices = 5;
 const maxHistoryEntries = 32;
 const historyPageSize = 8;
 const historyLifetime = 30 * 60_000;
+const ownRemovalMs = 60_000;
+const ownRemovalRoutes = [
+    ["relationship", "/users/@me/relationships/"],
+    ["guild", "/users/@me/guilds/"],
+    ["group", "/channels/"]
+] as const;
 const owner = `owner AS (
     SELECT ?1 AS account FROM meta WHERE k = 'me' AND JSON_EXTRACT(${logCacheDocument}, '$.id') = ?1
 )`;
@@ -168,6 +175,7 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
     const openHistoryPage = supports("relationship") && sleep && ui.supportsRevocablePageOnClose === true && typeof ui.openRevocablePage === "function"
         ? ui.openRevocablePage.bind(ui) : undefined;
     const shown = new Map<string, () => void>();
+    const ownRemovals = new Map<string, { account: string; at: number; }>();
     const tracked = new Map<Kind, Map<string, Entry>>();
     const pending = new Map<string, { removed: boolean; }>();
     let expectedAccount: string | null | undefined;
@@ -315,6 +323,7 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
 
     function invalidate() {
         generation++;
+        ownRemovals.clear();
         trackedAccount = undefined;
         tracked.clear();
         pending.clear();
@@ -437,6 +446,9 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
             if (kind === "relationship") {
                 try { saveRelations(account, entries); } catch { }
             }
+            const own = ownRemovals.get(key);
+            ownRemovals.delete(key);
+            if (own?.account === account && now() - own.at >= 0 && now() - own.at < ownRemovalMs) return;
             if (historyApproval && historyApproval === historyConsent && (!previousHistory || currentHistory(previousHistory))) {
                 try { rememberRemoval(account, previous); } catch { }
             }
@@ -460,6 +472,18 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
             if (addition != null) hook(addition, { after: (payload, ok) => { if (ok) void change(kind, payload, false); } });
         }
     }
+    const onRequest = typeof host.discord?.onRequest === "function" ? host.discord.onRequest.bind(host.discord) : undefined;
+    const stopRequests = onRequest ? ownRemovalRoutes.filter(([kind]) => supports(kind)).flatMap(([kind, pathPrefix]) => {
+        try {
+            return [onRequest({ method: "DELETE", pathPrefix }, ({ path }) => {
+                const id = typeof path === "string" ? path.slice(pathPrefix.length) : undefined;
+                const account = foreground();
+                if (!active || !account || !isSnowflake(id)) return;
+                if (ownRemovals.size >= maxNotices * 8) ownRemovals.clear();
+                ownRemovals.set(`${kind}:${id}`, { account, at: now() });
+            })];
+        } catch { return []; }
+    }) : [];
     if (gateway.ready != null) hook(gateway.ready, { after: (payload, ok) => {
         const account = payload?.user?.id;
         if (!ok || !isSnowflake(account)) return;
@@ -470,7 +494,14 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
         else refresh();
     } });
     host.onAccountSwitch(account => { expectedAccount = account; savingAccount = undefined; revokeHistory(); reset(); });
-    const dispose = () => { active = false; revokeHistory(); invalidate(); };
+    const dispose = () => {
+        active = false;
+        revokeHistory();
+        invalidate();
+        for (const stop of stopRequests) {
+            try { stop(); } catch { }
+        }
+    };
     host.onUnload(dispose);
     reset();
     return { title, dispose, ...(openHistoryPage && { buttons: [{ label: historyTitle, onPress: openHistory }] }) };

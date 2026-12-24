@@ -32,7 +32,7 @@ function fixture(t, options = {}) {
     put("relationships", request, { type: 3, user: { id: request, username: "Lucas" } });
     put("guilds", guild, { properties: { id: guild, name: "Les Saisons" } });
     put("channels", group, { type: 3, name: "Les amis" });
-    const notifications = [], queries = [], controls = {}, hooks = new Map();
+    const notifications = [], queries = [], controls = {}, hooks = new Map(), requests = [], stopped = [];
     const historyPages = [], historyTimers = [], toasts = [];
     const available = options.gateway ?? ["ready", "relationshipRemove", "relationshipAdd", "relationshipUpdate", "guildDelete", "guildCreate", "channelDelete", "channelCreate"];
     let schema, onSwitch, dispose, beforeQuery, onSleep, account = A;
@@ -41,6 +41,11 @@ function fixture(t, options = {}) {
         storage: options.storage,
         gateway: Object.fromEntries(available.map(name => [name, name])),
         hook(signal, handler) { hooks.set(signal, handler); },
+        ...(options.requests && { discord: { onRequest(filter, handler) {
+            const entry = { filter, handler };
+            requests.push(entry);
+            return () => { stopped.push(entry); };
+        } } }),
         ui: {
             currentPlace: () => ({ currentUserId: account }),
             notify(message) {
@@ -83,7 +88,10 @@ function fixture(t, options = {}) {
     const module = registerRelationshipNotifier(host, options, () => clock);
     if (options.offline) controls.relationshipNotifierOffline = true;
     return {
-        module, schema, notifications, queries, hooks, put, erase, owner, historyPages, historyTimers, toasts,
+        module, schema, notifications, queries, hooks, put, erase, owner, historyPages, historyTimers, toasts, requests, stopped,
+        send(method, path) {
+            for (const { filter, handler } of requests) if (filter.method === method && path.startsWith(filter.pathPrefix)) handler({ method, path });
+        },
         switch(id, signal = true) { account = id; if (signal) onSwitch?.(account); },
         unload() { dispose?.(); },
         delayQuery(fn) { beforeQuery = fn; },
@@ -414,4 +422,35 @@ test("revokes the native history on account switches, disable and unload without
     assert.match(c.sections[0].text, /Aucun retrait confirmé/);
     f.unload();
     assert.equal(c.revoked, true);
+});
+
+test("removals requested by the user are not announced, like Classic", async t => {
+    const f = fixture(t, { enabled: true, requests: true });
+    await tick();
+    assert.deepEqual(f.requests.map(({ filter }) => filter.pathPrefix), ["/users/@me/relationships/", "/users/@me/guilds/", "/channels/"]);
+    f.send("DELETE", "/users/@me/relationships/" + friend);
+    f.send("DELETE", "/users/@me/guilds/" + guild);
+    f.send("DELETE", "/channels/" + group);
+    f.send("DELETE", "/channels/" + request + "/messages/" + friend);
+    f.erase("relationships", friend);
+    f.erase("relationships", request);
+    f.erase("guilds", guild);
+    f.erase("channels", group);
+    f.fire("relationshipRemove", { id: friend, type: 1 });
+    f.fire("relationshipRemove", { id: request, type: 3 });
+    f.fire("guildDelete", { id: guild });
+    f.fire("channelDelete", { id: group, type: 3 });
+    await tick();
+    assert.deepEqual(f.notifications.map(x => x.body), ["La demande d’ami de Lucas n’est plus en attente."]);
+    f.put("guilds", guild, { properties: { id: guild, name: "Les Saisons" } });
+    f.fire("guildCreate", { id: guild });
+    await tick();
+    f.send("DELETE", "/users/@me/guilds/" + guild);
+    f.advance(61_000);
+    f.erase("guilds", guild);
+    f.fire("guildDelete", { id: guild });
+    await tick();
+    assert.equal(f.notifications.at(-1).body, "« Les Saisons » ne figure plus dans tes serveurs.");
+    f.unload();
+    assert.equal(f.stopped.length, 3);
 });
