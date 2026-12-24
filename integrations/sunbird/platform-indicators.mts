@@ -5,6 +5,7 @@
  */
 
 import { isSnowflake } from "./portable-settings.mjs";
+import { registerPresenceSnapshots } from "./presence-snapshots.mts";
 
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Location = "list" | "messages" | "profiles";
@@ -80,7 +81,8 @@ export function registerPlatformIndicators(host: Host, defaults: Preferences = {
 
     // A snapshot, never a presence history. No disk, requests or polling.
     type Device = { platform: typeof platforms[number]; state: keyof typeof colors; };
-    const cache = new Map<string, { states: Device[]; bot: boolean; }>();
+    const cache = new Map<string, { states: Device[]; bot: boolean; guild?: string | null; }>();
+    let discardSnapshot: (() => void) | undefined;
     let selected: string | null | undefined;
     let owner: string | undefined;
     let live = true;
@@ -90,6 +92,7 @@ export function registerPlatformIndicators(host: Host, defaults: Preferences = {
         }
     }
     function clear() {
+        discardSnapshot?.();
         owner = undefined;
         cache.clear();
         invalidate();
@@ -108,7 +111,7 @@ export function registerPlatformIndicators(host: Host, defaults: Preferences = {
         const here = place();
         if (!here || owner !== here.id || (currentUserId != null && currentUserId !== here.id)) return null;
         const entry = cache.get(userId);
-        if (!entry || (entry.bot && !settings.platformIndicatorsBots)) return null;
+        if (!entry || (entry.guild && entry.guild !== here.guild) || (entry.bot && !settings.platformIndicatorsBots)) return null;
         return {
             text: entry.states.map(({ platform }) => platform.label).join(" · "),
             icons: entry.states.map(({ platform, state }) => ({ svg: platform.svg, color: color(platform.key, state) }))
@@ -130,16 +133,15 @@ export function registerPlatformIndicators(host: Host, defaults: Preferences = {
     function color(key: string, state: keyof typeof colors) {
         return key === "mobile" && !settings.platformIndicatorsMobileColor ? colors.online : colors[state];
     }
-    host.hook(gateway.presenceUpdate, {
-        after(event, ok) {
+    function receive(here: { id: string; }, rows: Presence[]) {
+        if (owner !== here.id) {
+            if (owner) clear();
+            owner = here.id;
+        }
+        let changed = false;
+        for (const event of rows) {
             const id = event?.user?.id;
-            if (!live || ok !== true || !settings.platformIndicatorsEnabled || !isSnowflake(id) || !surfaces.some(s => s.handle)) return;
-            const here = place();
-            if (!here || (event.guild_id != null && (!isSnowflake(event.guild_id) || event.guild_id !== here.guild))) return;
-            if (owner !== here.id) {
-                if (owner) clear();
-                owner = here.id;
-            }
+            if (!isSnowflake(id)) continue;
             const previous = cache.get(id);
             const bot = event.user?.bot ?? previous?.bot ?? false;
             const states = available(event.status) ? platforms.flatMap(platform => {
@@ -147,23 +149,34 @@ export function registerPlatformIndicators(host: Host, defaults: Preferences = {
                 return available(state) ? [{ platform, state }] : [];
             }) : [];
             if (!states.length) {
-                if (cache.delete(id)) invalidate(id);
-                return;
+                if (cache.delete(id)) changed = true;
+                continue;
             }
-            if (previous?.bot === bot && previous.states.length === states.length
-                && states.every(({ platform, state }, i) => previous.states[i].platform === platform && previous.states[i].state === state)) return;
+            if (previous?.bot === bot && previous.guild === event.guild_id && previous.states.length === states.length
+                && states.every(({ platform, state }, i) => previous.states[i].platform === platform && previous.states[i].state === state)) continue;
             if (!previous && cache.size >= 4096) {
                 const oldest = cache.keys().next().value;
-                if (oldest) { cache.delete(oldest); invalidate(oldest); }
+                if (oldest) { cache.delete(oldest); if (rows.length === 1) invalidate(oldest); }
             }
-            cache.set(id, { states, bot });
-            invalidate(id);
+            cache.set(id, { states, bot, guild: event.guild_id });
+            changed = true;
+        }
+        if (changed) invalidate(rows.length === 1 ? rows[0].user?.id : undefined);
+    }
+    host.hook(gateway.presenceUpdate, {
+        after(event, ok) {
+            if (ok !== true || !isSnowflake(event?.user?.id) || !surfaces.some(s => s.handle)) return;
+            const here = place();
+            if (!here || (event.guild_id != null && (!isSnowflake(event.guild_id) || event.guild_id !== here.guild))) return;
+            receive(here, [event]);
         }
     });
-    if (gateway.ready != null) host.hook(gateway.ready, { after(_, ok) { if (ok && live) clear(); } });
+    discardSnapshot = registerPresenceSnapshots<Presence>(gateway, host.hook.bind(host),
+        () => surfaces.some(s => s.handle) ? place() : undefined, clear, receive);
     host.onAccountSwitch(id => { selected = id; clear(); });
     host.onUnload(() => {
         live = false;
+        discardSnapshot();
         cache.clear();
         for (const surface of surfaces) surface.handle?.();
     });

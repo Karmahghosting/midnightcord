@@ -30,7 +30,8 @@ function fixture(defaults = { enabled: true }) {
             for (const [k, v] of Object.entries(spec)) settings[k] = v.default;
             return settings;
         } },
-        gateway: { presenceUpdate: "presence", ready: "ready" },
+        gateway: { presenceUpdate: "presence", ready: "ready", readySupplemental: "supplemental", guildCreate: "guild",
+            guildMembersChunk: "chunk", guildMemberListUpdate: "members" },
         hook(key, { after }) { hooks[key] = after; },
         onAccountSwitch(fn) { onSwitch = fn; },
         onUnload(fn) { onUnload = fn; }
@@ -85,6 +86,65 @@ test("resets on a new session and ignores failed events, unrelated guilds and st
     f.hooks.presence(update, true);
     assert.equal(stale({ userId }), null);
     assert.deepEqual(f.renders, {});
+});
+
+test("initial guild presences and member snapshots paint explicit devices before the first live update", () => {
+    const f = fixture();
+    const { guild_id, ...row } = update;
+    f.hooks.ready({ user: { id: account }, guilds: [{ id: guild, presences: [row] }] }, true);
+    assert.equal(f.renders.profile({ userId }), "Ordinateur · Mobile");
+    f.place.guildId = account;
+    assert.equal(f.renders.profile({ userId }), null);
+    f.place.guildId = guild;
+    f.hooks.chunk({ guild_id, presences: [{ ...row, status: "offline" }] }, true);
+    assert.equal(f.renders.list({ userId }), null);
+    const member = { user: { id: userId }, presence: { status: "idle", client_status: { web: "idle" } } };
+    f.hooks.members({ guild_id, ops: [{ op: "SYNC", items: [{ member }] }] }, true);
+    assert.equal(f.renders.profile({ userId }), "Web");
+    f.hooks.members({ guild_id, ops: [{ op: "UPDATE", item: { member: { ...member, presence: { status: "offline" } } } }] }, true);
+    assert.equal(f.renders.list({ userId }), null);
+    f.hooks.guild({ id: guild, presences: [row] }, true);
+    assert.equal(f.renders.profile({ userId }), "Ordinateur · Mobile");
+});
+
+test("supplemental merged presences use the active READY guild order and verified friends only once", () => {
+    const f = fixture();
+    const friend = "723456789012345679";
+    const ready = { user: { id: account }, relationships: [{ id: friend, type: 1 }], guilds: [{ id: userId }, { id: guild }] };
+    const row = { user_id: userId, status: "online", client_status: { desktop: "online" } };
+    const supplemental = { merged_presences: { guilds: [[], [row]], friends: [{ ...row, user_id: friend }, { ...row, user_id: guild }] } };
+    f.hooks.supplemental(supplemental, true);
+    assert.equal(f.renders.list({ userId }), null);
+    f.hooks.ready(ready, true);
+    f.draws.length = 0;
+    f.hooks.supplemental(supplemental, true);
+    assert.equal(f.draws.length, 3);
+    assert.equal(f.renders.profile({ userId }), "Ordinateur");
+    assert.equal(f.renders.profile({ userId: friend }), "Ordinateur");
+    assert.equal(f.renders.profile({ userId: guild }), null);
+    f.hooks.presence({ ...update, status: "offline" }, true);
+    f.hooks.supplemental(supplemental, true);
+    assert.equal(f.renders.list({ userId }), null);
+    f.hooks.ready(ready, true);
+    f.onSwitch(null);
+    f.onSwitch(account);
+    f.hooks.supplemental(supplemental, true);
+    assert.equal(f.renders.list({ userId: friend }), null);
+});
+
+test("malformed or out-of-scope snapshots do not populate the active list", () => {
+    const f = fixture();
+    const { guild_id, ...row } = update;
+    f.hooks.ready({ user: { id: userId }, guilds: [{ id: guild, presences: [row] }] }, true);
+    f.hooks.guild({ id: account, presences: [row] }, true);
+    f.hooks.chunk({ guild_id, presences: [row] }, false);
+    f.hooks.chunk({ guild_id, presences: [{ ...row, user_id: account }, { ...row, guild_id: userId }] }, true);
+    f.hooks.chunk({ guild_id, presences: Array(4097).fill(row) }, true);
+    f.hooks.members({ guild_id, ops: [{ op: "INSERT", item: { member: { user: { id: account }, presence: row } } }] }, true);
+    f.hooks.ready({ user: { id: account }, guilds: [{ id: guild }] }, true);
+    f.hooks.supplemental({ merged_presences: { guilds: [[row], []] } }, true);
+    assert.equal(f.renders.list({ userId }), null);
+    assert.equal(f.renders.list({ userId: account }), null);
 });
 
 test("settings are opt-in, portable and independent for profiles, bots and message authors", () => {
