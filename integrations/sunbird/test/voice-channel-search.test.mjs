@@ -46,7 +46,7 @@ test("voice search accepts both forms of the name and disambiguates simplified l
     assert.deepEqual(f.labels(), ["labo · Vocal"]);
 });
 
-function fixture(t, { enabled = true, nativeProof = true, hasHeader = true, formatName } = {}) {
+function fixture(t, { enabled = true, nativeProof = true, hasHeader = true, formatName, withRoster = false } = {}) {
     const database = new DatabaseSync(":memory:");
     t.after(() => database.close());
     database.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB)");
@@ -73,7 +73,8 @@ function fixture(t, { enabled = true, nativeProof = true, hasHeader = true, form
     const on = new Map();
     const settings = {};
     let place = { currentUserId: account, channelId: current, guildId };
-    let schema, header, headerRemovals = 0, unload, switchAccount;
+    const hooks = new Map(), unloads = [], switches = [];
+    let schema, header, headerRemovals = 0;
     const plugin = registerVoiceChannelSearch({
         platform: "windows",
         settings: { define(spec) {
@@ -96,7 +97,7 @@ function fixture(t, { enabled = true, nativeProof = true, hasHeader = true, form
             addChannelDecoration(options) {
                 const subscription = { ...options, removed: false };
                 observations.push(subscription);
-                return () => { subscription.removed = true; };
+                return Object.assign(() => { subscription.removed = true; }, { update() {} });
             },
             openRevocablePage(spec) {
                 const page = { ...spec, closed: false, revoke() { page.closed = true; spec.onClose(); } };
@@ -106,11 +107,12 @@ function fixture(t, { enabled = true, nativeProof = true, hasHeader = true, form
             openUrl(url) { opened.push(url); },
             toast(value) { notices.push(value); }
         },
-        gateway: { channelDelete: "channel-delete", guildRoleUpdate: "role-update" },
+        gateway: { channelDelete: "channel-delete", guildRoleUpdate: "role-update", guildCreate: "guild", voiceStateUpdate: "voice" },
+        hook: withRoster ? (name, handler) => hooks.set(name, handler.after) : undefined,
         on(name, callback) { on.set(name, callback); },
         sleep(ms) { return new Promise(resolve => timers.push({ ms, resolve })); },
-        onUnload(fn) { unload = fn; },
-        onAccountSwitch(fn) { switchAccount = fn; }
+        onUnload(fn) { unloads.push(fn); },
+        onAccountSwitch(fn) { switches.push(fn); }
     }, { enabled }, formatName);
     plugin?.refresh();
 
@@ -138,10 +140,48 @@ function fixture(t, { enabled = true, nativeProof = true, hasHeader = true, form
         setPlace(next) { place = next; },
         disable() { settings.voiceChannelSearchEnabled = false; schema.voiceChannelSearchEnabled.onChange(); },
         emit(name, event) { on.get(name)?.(event); },
-        unload() { unload(); },
-        switchAccount(id) { switchAccount(id); }
+        activity(enabled) { settings.voiceChannelSearchActivity = enabled; schema.voiceChannelSearchActivity.onChange(); },
+        observe(name, payload) { hooks.get(name)?.(payload, true); },
+        unload() { for (const fn of unloads) fn(); },
+        switchAccount(id) { for (const fn of switches) fn(id); }
     };
 }
+
+test("activity ranks the visible rooms by verified counts, with live updates when filtering", async t => {
+    const f = fixture(t, { withRoster: true });
+    f.draw(voice);
+    f.draw(stage);
+    await setImmediate();
+    const state = (user_id, channel_id) => ({ guild_id: guildId, user_id, channel_id });
+    f.observe("guild", { id: guildId, voice_states: [state(account, stage), state(foreignAccount, stage)] });
+    f.header.onPress();
+    f.draw(voice);
+    f.draw(stage);
+    f.draw(unobserved);
+    await f.wake();
+    assert.deepEqual(f.labels(), ["Conférence · Conférence · 2 participants · En cours", "Autre vocal · Vocal", "Café du labo · Vocal · 0 participant"]);
+    f.observe("voice", state(foreignAccount, voice));
+    f.input().onSubmit("cafe");
+    assert.deepEqual(f.labels(), ["Café du labo · Vocal · 1 participant"]);
+    f.observe("guild", { id: guildId, voice_states: [state(account, voice), state(account, stage)] });
+    f.input().onSubmit("cafe");
+    assert.deepEqual(f.labels(), ["Café du labo · Vocal"]);
+    f.activity(false);
+    assert.equal(f.observations[0].removed, true);
+    assert.equal(f.pages.at(-1).closed, true);
+});
+
+test("a redacted room can never be opened, even if its row is still visible", async t => {
+    const f = fixture(t);
+    f.header.onPress();
+    f.draw(voice);
+    await f.wake();
+    f.button(/Café/).onPress();
+    f.put(voice, "Café du labo", { redacted: true });
+    f.draw(voice);
+    await f.wake();
+    assert.deepEqual(f.opened, []);
+});
 
 test("native header searches only freshly rendered, verified voice and Stage rows", async t => {
     const f = fixture(t);

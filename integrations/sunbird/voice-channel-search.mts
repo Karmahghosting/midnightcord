@@ -3,6 +3,7 @@
 import { logCacheDocument, logCacheKey, type MessageLogScope, type MessageLogStores, sameLogScope } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import type { ChannelNameFormatter } from "./clean-channel-name.mts";
+import { createMemberVoiceCount, type MemberVoiceCountHost } from "./member-count-voice.mts";
 
 type Button = { label: string; onPress(): void; };
 type Section =
@@ -13,7 +14,6 @@ type Page = { revoke(): void; };
 type Channel = { id: string; name: string; searchName: string; kind: 2 | 13; };
 type Row = { owner?: unknown; id?: unknown; name?: unknown; kind?: unknown; };
 type Place = { currentUserId?: unknown; guildId?: unknown; channelId?: unknown; };
-type VisibleRow = { channelId?: unknown; currentUserId?: unknown; visible?: boolean; };
 type GatewayChange = { guild_id?: unknown; id?: unknown; user?: { id?: unknown; }; };
 type View = {
     scope: MessageLogScope;
@@ -27,14 +27,15 @@ interface Host {
     platform?: string;
     settings: { define(schema: {
         voiceChannelSearchEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
+        voiceChannelSearchActivity?: { type: "switch"; title: string; default: boolean; onChange(): void; };
         voiceChannelSearchOpen: { type: "button"; title: string; onPress(): void; };
-    }): { readonly voiceChannelSearchEnabled: boolean; }; };
+    }): { readonly voiceChannelSearchEnabled: boolean; readonly voiceChannelSearchActivity?: boolean; }; };
     ui: {
         supportsVisibleChannelDecorationContext?: boolean;
         supportsRevocablePageInput?: boolean;
         supportsRevocablePageOnClose?: boolean;
         currentPlace?(): Place;
-        addChannelDecoration?(options: { side: "end"; observeVisible: true; render(context: VisibleRow): null; }): () => void;
+        addChannelDecoration?: MemberVoiceCountHost["ui"]["addChannelDecoration"];
         addHeaderButton?(options: Button & { icon: string; }): () => void;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         openUrl?(url: string): void;
@@ -42,9 +43,10 @@ interface Host {
     };
     stores?: MessageLogStores;
     gateway?: Record<string, unknown>;
+    hook?: MemberVoiceCountHost["hook"];
     on?(signal: unknown, handler: (event: GatewayChange) => void): void;
     sleep?(milliseconds: number): Promise<void>;
-    onAccountSwitch?(handler: (accountId: string | null) => void): void;
+    onAccountSwitch?: MemberVoiceCountHost["onAccountSwitch"];
     onUnload?(cleanup: () => void): void;
 }
 
@@ -81,6 +83,7 @@ WITH owner AS (
         AND JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') IN (2, 13)
         AND JSON_TYPE(doc, '$.name') = 'text' AND LENGTH(JSON_EXTRACT(doc, '$.name')) BETWEEN 1 AND 100
         AND COALESCE(JSON_TYPE(doc, '$.hidden'), 'false') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.redacted'), 'false') IN ('null', 'false')
         AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'false') IN ('null', 'false')
         AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
         AND COALESCE(JSON_TYPE(doc, '$.unavailable'), 'false') IN ('null', 'false')
@@ -133,8 +136,13 @@ export function registerVoiceChannelSearch(host: Host, defaults: { enabled?: boo
     let account: string | null | undefined;
     let view: View | undefined;
     let removeHeader: (() => void) | undefined;
+    const roster = createMemberVoiceCount(host, () => enabled() && settings.voiceChannelSearchActivity === true, false);
     const settings = host.settings.define({
         voiceChannelSearchEnabled: { type: "switch", title: "Recherche des salons vocaux", default: defaults.enabled === true, onChange: refresh },
+        ...(roster && { voiceChannelSearchActivity: {
+            type: "switch" as const, title: "Afficher les effectifs et trier les salons par activité", default: true,
+            onChange() { invalidate(); refresh(); }
+        } }),
         voiceChannelSearchOpen: { type: "button", title, onPress: browse }
     });
 
@@ -161,6 +169,7 @@ export function registerVoiceChannelSearch(host: Host, defaults: { enabled?: boo
     }
 
     function refresh() {
+        roster?.refresh();
         if (!enabled()) {
             invalidate();
             const remove = removeHeader;
@@ -224,9 +233,15 @@ export function registerVoiceChannelSearch(host: Host, defaults: { enabled?: boo
         selected.page = undefined;
         close(previous);
         const query = searchKey(selected.query).split(/\s+/u).filter(Boolean);
+        const activity = new Map(selected.channels.map(({ id }) => [id, roster?.occupancy(selected.scope, id)]));
+        // Keep pagination stable when someone moves while the user is browsing results.
+        if (offset === 0) {
+            selected.channels.sort((a, b) => (activity.get(b.id)?.count ?? 0) - (activity.get(a.id)?.count ?? 0)
+                || a.searchName.localeCompare(b.searchName) || a.id.localeCompare(b.id));
+        }
         const channels = selected.channels.map(channel => {
             const name = formatName?.(channel.name, channel.kind) ?? channel.name;
-            return { ...channel, name, displayKey: name === channel.name ? channel.searchName : searchKey(name) };
+            return { ...channel, state: activity.get(channel.id), name, displayKey: name === channel.name ? channel.searchName : searchKey(name) };
         });
         const matches = channels.filter(({ searchName, displayKey }) => query.every(term => searchName.includes(term) || displayKey.includes(term)));
         const names = new Map<string, number>();
@@ -248,10 +263,11 @@ export function registerVoiceChannelSearch(host: Host, defaults: { enabled?: boo
                 : selected.query ? "Aucun salon affiché ne correspond à cette recherche."
                     : "Aucun salon vocal relevé dans la liste de Discord. Affiche les salons souhaités et relance la recherche." }
         ];
-        for (const { id, name, displayKey, kind } of matches.slice(offset, offset + pageSize)) {
+        for (const { id, name, displayKey, kind, state } of matches.slice(offset, offset + pageSize)) {
             const location = kind === 2 ? "Vocal" : "Conférence";
             const duplicate = names.get(kind + displayKey) !== 1 ? ` · ${id}` : "";
-            sections.push({ type: "buttons", buttons: [{ label: `${name} · ${location}${duplicate}`, onPress() {
+            const participants = state ? ` · ${state.count} participant${state.count > 1 ? "s" : ""}${state.joined ? " · En cours" : ""}` : "";
+            sections.push({ type: "buttons", buttons: [{ label: `${name} · ${location}${duplicate}${participants}`, onPress() {
                 if (panel && canInteract()) void verifyAndOpen(selected, panel, id);
             } }] });
         }
@@ -272,7 +288,7 @@ export function registerVoiceChannelSearch(host: Host, defaults: { enabled?: boo
             if (!current(selected)) return;
             const channels = await findChannels(cache, selected.scope, ids);
             if (!current(selected)) return;
-            selected.channels = channels.sort((a, b) => a.searchName.localeCompare(b.searchName) || a.id.localeCompare(b.id));
+            selected.channels = channels;
             show(selected, 0);
         } catch {
             if (current(selected)) { invalidate(); notice(unavailable); }
