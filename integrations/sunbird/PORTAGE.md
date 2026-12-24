@@ -5,12 +5,12 @@ Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midn
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Midnightcord | 69 | 14 | 55 | 138 |
-| Hérités | 102 | 50 | 126 | 278 |
-| Total | 171 | 64 | 181 | 416 |
+| Hérités | 101 | 50 | 127 | 278 |
+| Total | 170 | 64 | 182 | 416 |
 
 La jauge de [midnightcord.fr](https://midnightcord.fr/) mesure la part des plugins dont au moins une fonction a été portée. Elle additionne les colonnes « Partiels identifiés » et « À vérifier » et divise le résultat par le total. Pour chaque nouveau portage, déplacer le plugin dans sa ligne d’origine et actualiser la ligne Total au même commit. Le site relit ce tableau automatiquement.
 
-Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 181 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
+Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 39 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 182 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
 
 Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cfa6391270ecad36af3d3023c07d3eed67bad42) contient 81 composants WASM. Chacun a réussi un cycle d’activation, de désactivation et de réactivation dans le simulateur Windows de Sunbird. Plusieurs plugins utilisent le même composant. Le nombre de composants ne sert donc pas au calcul de la jauge.
 
@@ -24,6 +24,7 @@ Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnem
 - **[KeepCurrentChannel](keep-current-channel.mts)** — Restauration immédiate du dernier salon vérifié de chaque compte, au démarrage ou au changement de compte. Les réponses tardives ne remplacent plus une navigation manuelle.
 - **[SpotifyShareCommands](spotify-share-commands.mts)** — Les commandes /track, /album et /artist rendent le lien au client avec le texte facultatif. Le bouton du composeur et Backpack préparent un brouillon. Le compte, le salon et la validité de l’écoute sont revérifiés.
 - **[VcNarrator](vc-narrator.mts)** — Sept modèles prévisualisables. Les déplacements annoncent la destination si elle est visible. Les conférences peuvent exclure les auditeurs. La restitution vocale Windows reste à écouter en session.
+- **[FriendInvites](friend-invites.mts)** — Consultation des liens privés, de leurs échéances et utilisations. Les boutons de création et de révocation demandent confirmation et utilisent les opérations natives disponibles. Activation indépendante de FriendCodes.
 
 ## Dernières intégrations
 
@@ -195,7 +196,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] VoiceMessages
 - [ ] VolumeBooster
 
-### Plugins hérités (102)
+### Plugins hérités (101)
 
 - [ ] AltKrispSwitch
 - [ ] AlwaysAnimate
@@ -230,7 +231,6 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] FileUpload
 - [ ] FixCodeblockGap
 - [ ] ForwardAnywhere
-- [ ] FriendInvites
 - [ ] FullSearchContext
 - [ ] FullUserInChatbox
 - [ ] FullVCPFP
