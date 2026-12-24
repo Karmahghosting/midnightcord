@@ -5,8 +5,10 @@
 
 import { base64 } from "@scure/base";
 
+import { type DiscordImageReply, parseDiscordImageReply } from "./discord-attached-image.mts";
 import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
 import { isSnowflake } from "./portable-settings.mjs";
+import { encodeProfileSetsImage, maxProfileSetsImageBytes } from "./profile-sets-import.mts";
 import { avatarBounds, type AvatarImage, cropAvatarPng, decodeAvatarPng, type Frame, maxAvatarFile } from "./unlocked-avatar-zoom-png.mts";
 
 type Button = { label: string; onPress(): void; };
@@ -20,13 +22,18 @@ type Schema = {
 
 interface Host {
     platform?: string;
-    discord?: { foregroundUser?(): string | null; };
+    discord?: {
+        foregroundUser?(): string | null;
+        canPatchForForeground?(path: string): boolean;
+        patchForForeground?(account: string, path: "/users/@me", body: { avatar: string; }): Promise<DiscordImageReply>;
+    };
     native?: NativeLibraryLoader & { call?(id: number, entry: string, input: string): string | undefined; };
     settings: { define(schema: Schema): { readonly [K in keyof Schema]: Schema[K]["default"]; }; };
     ui: {
         supportsRevocablePageOnClose?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
+        choose?(options: { title: string; message: string; options: (string | { label: string; danger: boolean; })[]; }): Promise<number>;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<string>;
         toast?(text: string): void;
     };
@@ -36,6 +43,8 @@ interface Host {
 }
 
 const label = "Recadrer un avatar PNG";
+const profilePath = "/users/@me";
+const notConfirmed = "Discord n’a pas confirmé le changement d’avatar. Vérifie ton profil avant de réessayer.";
 const invalid = "Choisis un PNG statique de 1 Mio et 1 048 576 pixels maximum, en 8 bits, sans palette ni entrelacement.";
 const multiplier = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 2 && value <= 16 ? value : 4;
 
@@ -46,6 +55,12 @@ export function registerUnlockedAvatarZoom(host: Host, library?: NativeLibrary |
         || typeof ui.toast !== "function" || typeof host.sleep !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const owner = discord.foregroundUser.bind(discord);
+    const patch = discord.patchForForeground?.bind(discord);
+    const confirm = ui.choose?.bind(ui);
+    function canApply() {
+        try { return !!patch && !!confirm && discord?.canPatchForForeground?.(profilePath) === true; }
+        catch { return false; }
+    }
     const open = ui.openRevocablePage.bind(ui);
     const choose = ui.chooseLocalFile.bind(ui);
     const save = ui.offerFileDownload.bind(ui);
@@ -57,6 +72,7 @@ export function registerUnlockedAvatarZoom(host: Host, library?: NativeLibrary |
     let session: Editor | undefined;
     let expected: string | null | undefined;
     let active = true;
+    let updating = false;
     const settings = host.settings.define({
         unlockedAvatarZoomEnabled: { type: "switch", title: "Recadrage local des avatars", default: defaults.enabled === true, onChange: reset },
         unlockedAvatarZoomMultiplier: {
@@ -121,7 +137,32 @@ export function registerUnlockedAvatarZoom(host: Host, library?: NativeLibrary |
             if (!current()) closePreview(editor);
         }
 
-        async function render(exportFile: boolean) {
+        async function applyAvatar(output: Uint8Array) {
+            if (!patch || !confirm || !id || !canApply() || updating) return;
+            if (output.length > maxProfileSetsImageBytes)
+                return notify("Ce PNG dépasse 190 Kio. Augmente le zoom ou enregistre le fichier pour l’importer dans Discord.");
+            const avatar = encodeProfileSetsImage(output, "png");
+            if (!avatar) return notify("Le PNG recadré ne peut pas être utilisé comme avatar.");
+            const decision = await confirm({
+                title: "Remplacer ton avatar Discord ?",
+                message: "Le recadrage à " + frame.zoom + "× remplacera l’avatar global du compte " + id + ".",
+                options: ["Annuler", { label: "Remplacer mon avatar", danger: true }]
+            });
+            if (decision !== 1 || !current() || !canApply() || updating) return;
+            updating = true;
+            try {
+                const reply = await patch(id, profilePath, { avatar });
+                if (!current()) return;
+                if (reply.status === 429) return notify("Discord limite les changements d’avatar. Réessaie dans un moment.");
+                const profile = parseDiscordImageReply(reply, 65_536);
+                if (profile?.id !== id || typeof profile.avatar !== "string" || !/^[a-f0-9]{32}(?![\s\S])/u.test(profile.avatar))
+                    return notify(notConfirmed);
+                reset();
+                notify("Avatar Discord mis à jour.");
+            } finally { updating = false; }
+        }
+
+        async function render(action: "export" | "preview" | "apply") {
             if (busy || !current() || !editor.image) return;
             busy = true;
             closePreview(editor);
@@ -129,7 +170,8 @@ export function registerUnlockedAvatarZoom(host: Host, library?: NativeLibrary |
             try {
                 output = await cropAvatarPng(editor.image, frame, pause);
                 await pause();
-                if (!exportFile) return await preview(output);
+                if (action === "preview") return await preview(output);
+                if (action === "apply") return await applyAvatar(output);
                 const result = await save({ filename: "avatar.png", data: output });
                 if (!current() || result === "cancelled") return;
                 if (result === "saved") {
@@ -137,7 +179,8 @@ export function registerUnlockedAvatarZoom(host: Host, library?: NativeLibrary |
                     notify("Avatar enregistré sur cet appareil. Ton profil Discord reste inchangé.");
                 } else notify("Impossible d’enregistrer l’avatar. Choisis un nouveau nom de fichier.");
             } catch {
-                if (current()) notify(exportFile ? "Impossible d’enregistrer ce PNG." : "Aperçu indisponible. Ferme la loupe si elle est ouverte.");
+                if (current()) notify(action === "apply" ? notConfirmed : action === "export"
+                    ? "Impossible d’enregistrer ce PNG." : "Aperçu indisponible. Ferme la loupe si elle est ouverte.");
             } finally {
                 output?.fill(0);
                 busy = false;
@@ -151,6 +194,7 @@ export function registerUnlockedAvatarZoom(host: Host, library?: NativeLibrary |
             const valid = () => generation === own && current();
             const { width, height } = editor.image;
             const { x, y, size } = avatarBounds(editor.image, frame);
+            const supported = canApply();
             const action = (label: string, run: () => void): Button => ({
                 label, onPress() { if (valid() && !busy) run(); }
             });
@@ -181,12 +225,14 @@ export function registerUnlockedAvatarZoom(host: Host, library?: NativeLibrary |
                     sections: [
                         { type: "text", text: "Source " + width + " × " + height + " px · Zoom " + frame.zoom + "×\n"
                             + "Carré de " + size + " × " + size + " px · Position " + x + ", " + y + "\n"
-                            + "Seule une copie locale est créée. Tu peux ensuite la choisir dans ton profil Discord." },
+                            + (supported ? "Tu peux enregistrer une copie ou remplacer ton avatar Discord après confirmation."
+                                : "Seule une copie locale est créée. Tu peux ensuite la choisir dans ton profil Discord.") },
                         { type: "buttons", buttons: zoom },
                         { type: "buttons", buttons: move },
                         { type: "buttons", buttons: [
-                            ...(load && call ? [action("Aperçu du cadrage", () => void render(false))] : []),
-                            action("Enregistrer le PNG", () => void render(true)),
+                            ...(load && call ? [action("Aperçu du cadrage", () => void render("preview"))] : []),
+                            action("Enregistrer le PNG", () => void render("export")),
+                            ...(supported ? [action("Appliquer à mon profil", () => void render("apply"))] : []),
                             action("Fermer", reset)
                         ] }
                     ],
@@ -219,7 +265,9 @@ export function registerUnlockedAvatarZoom(host: Host, library?: NativeLibrary |
     host.onUnload(() => { active = false; reset(); });
     return {
         title: "UnlockedAvatarZoom",
-        description: "Recadre un PNG statique de 1 Mio maximum avec un zoom jusqu’à 16× et enregistre une copie locale.",
+        description: canApply()
+            ? "Recadre un PNG jusqu’à 16× et applique-le à ton profil Discord après confirmation ou enregistre une copie."
+            : "Recadre un PNG statique de 1 Mio maximum avec un zoom jusqu’à 16× et enregistre une copie locale.",
         buttons: [{ label, onPress() { void start(); } }]
     };
 }

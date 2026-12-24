@@ -109,13 +109,13 @@ test("refuses bad checksums, malformed scanlines, decompression overflow, animat
     ]) await assert.rejects(decodeAvatarPng(data, pause));
 });
 
-function fixture({ viewer = true, choose = async () => png(), maximum = 16, enabled = true, delay = pause } = {}) {
+function fixture({ viewer = true, choose = async () => png(), maximum = 16, enabled = true, delay = pause, profile, confirm } = {}) {
     const pages = [], saves = [], calls = [], notices = [];
     let switched, unload, schema;
     const state = { account };
     const host = {
         platform: "windows",
-        discord: { foregroundUser: () => state.account },
+        discord: { foregroundUser: () => state.account, ...profile },
         sleep: delay,
         onAccountSwitch(fn) { switched = fn; },
         onUnload(fn) { unload = fn; },
@@ -132,6 +132,7 @@ function fixture({ viewer = true, choose = async () => png(), maximum = 16, enab
         },
         ui: {
             supportsRevocablePageOnClose: true,
+            choose: confirm,
             async chooseLocalFile(options) { assert.equal(options.maxBytes, maxAvatarFile); return choose(); },
             openRevocablePage(spec) {
                 const page = { ...spec, revoked: false, revoke() { page.revoked = true; spec.onClose(); } };
@@ -151,6 +152,86 @@ function fixture({ viewer = true, choose = async () => png(), maximum = 16, enab
         async press(label) { button(label).onPress(); await settle(); }
     };
 }
+
+const patchSupport = {
+    canPatchForForeground: path => path === "/users/@me",
+    patchForForeground: () => assert.fail("unexpected profile write")
+};
+const success = { ok: true, status: 200, text: () => JSON.stringify({ id: account, avatar: "a".repeat(32) }) };
+const apply = "Appliquer à mon profil";
+
+test("the native profile patch sends just the confirmed square, once, to the active account", async () => {
+    const confirmations = [], calls = [];
+    const f = fixture({
+        profile: { ...patchSupport, async patchForForeground(...args) { calls.push(args); return success; } },
+        async confirm(spec) { confirmations.push(spec); return 1; }
+    });
+    await f.start();
+    const stale = f.button(apply);
+    await f.press("Zoom +");
+    stale.onPress();
+    await f.press("Aperçu du cadrage");
+    const image = f.calls[0].data.split("\n")[1];
+    assert.deepEqual(calls, []);
+    assert.deepEqual(confirmations, []);
+    const button = f.button(apply);
+    button.onPress();
+    button.onPress();
+    await settle();
+    assert.equal(confirmations.length, 1);
+    assert.ok(confirmations[0].message.includes(account));
+    assert.equal(confirmations[0].options[1].danger, true);
+    assert.deepEqual(calls, [[account, "/users/@me", { avatar: "data:image/png;base64," + image }]]);
+    assert.equal(readCrop(Buffer.from(image, "base64")).size, 8);
+    assert.ok(f.pages.at(-1).revoked);
+    assert.deepEqual(f.saves, []);
+    assert.deepEqual(f.notices, ["Avatar Discord mis à jour."]);
+});
+
+test("profile changes require explicit SDK support, a confirmation and a still-current crop", async () => {
+    for (const profile of [undefined, { ...patchSupport, canPatchForForeground: () => false }, { patchForForeground() {} }]) {
+        const f = fixture({ profile, confirm: async () => 1 });
+        await f.start();
+        assert.equal(f.button(apply), undefined);
+        assert.ok(f.button("Enregistrer le PNG"));
+    }
+    for (const scenario of ["cancel", "permission", "switch", "close", "settings", "unload"]) {
+        const gate = Promise.withResolvers();
+        const calls = [];
+        let allowed = true;
+        const f = fixture({
+            profile: { canPatchForForeground: () => allowed, async patchForForeground(...args) { calls.push(args); return success; } },
+            confirm: () => gate.promise
+        });
+        await f.start();
+        await f.press(apply);
+        if (scenario === "permission") allowed = false;
+        if (scenario === "switch") { f.switch("223456789012345678"); f.switch(account); }
+        if (scenario === "close") f.pages.at(-1).revoke();
+        if (scenario === "settings") f.schema.unlockedAvatarZoomEnabled.onChange();
+        if (scenario === "unload") f.unload();
+        gate.resolve(scenario === "cancel" ? 0 : 1);
+        await settle();
+        assert.deepEqual(calls, []);
+        assert.deepEqual(f.notices, []);
+    }
+});
+
+test("refused, throttled or unverified patches keep the crop available for local export", async () => {
+    for (const reply of [
+        { status: 403, ok: false }, { status: 429 },
+        { ...success, text: () => JSON.stringify({ avatar: "a".repeat(32), id: "223456789012345678" }) },
+        { ...success, text: () => JSON.stringify({ id: account, avatar: "bad" }) }
+    ]) {
+        const f = fixture({ profile: { ...patchSupport, async patchForForeground() { return reply; } }, confirm: async () => 1 });
+        await f.start();
+        await f.press(apply);
+        assert.match(f.notices.at(-1), reply.status === 429 ? /limite/ : /pas confirmé/);
+        assert.equal(f.pages.at(-1).revoked, false);
+        await f.press("Enregistrer le PNG");
+        assert.equal(f.saves.length, 1);
+    }
+});
 
 test("the optional viewer receives the exact exported square and all saves need an explicit action", async () => {
     const source = png();
