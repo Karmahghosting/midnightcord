@@ -6,6 +6,7 @@ use serde_json::Value;
 pub struct Rules {
     pub hidden: [bool; 6],
     pub exceptions: BTreeSet<u64>,
+    pub names: BTreeSet<String>,
     pub block_list: bool,
 }
 
@@ -22,7 +23,27 @@ pub fn ids(input: &str) -> Result<BTreeSet<u64>, String> {
     Ok(ids)
 }
 
+// A local game without an application_id still has a display name. Keep
+// delimiters literal except for newlines ("Papers, Please" is one title).
+pub fn names(input: &str) -> Result<BTreeSet<String>, String> {
+    let mut names = BTreeSet::new();
+    for name in input.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if name.chars().count() > 128 || name.chars().any(char::is_control) {
+            return Err("Nom d’activité incorrect ou trop long (128 caractères maximum).".into());
+        }
+        names.insert(name.to_lowercase());
+        if names.len() > 500 {
+            return Err("Maximum de 500 noms d’activités.".into());
+        }
+    }
+    Ok(names)
+}
+
 impl Rules {
+    pub fn enabled(&self) -> bool {
+        self.hidden.contains(&true) || !self.names.is_empty() || (self.block_list && !self.exceptions.is_empty())
+    }
+
     fn hide(&self, activity: &Value) -> bool {
         let Some(kind @ (0..=3 | 5)) = activity.get("type").and_then(Value::as_u64) else {
             return false;
@@ -31,11 +52,13 @@ impl Rules {
         if id.is_some_and(|id| self.exceptions.contains(&id)) {
             return self.block_list;
         }
-        self.hidden[kind as usize]
+        self.hidden[kind as usize] || (!self.names.is_empty()
+            && activity.get("name").and_then(Value::as_str)
+                .is_some_and(|name| self.names.contains(&name.trim().to_lowercase())))
     }
 
     pub fn filter(&self, data: &str) -> Option<String> {
-        if !self.hidden.contains(&true) && (!self.block_list || self.exceptions.is_empty()) {
+        if !self.enabled() {
             return None;
         }
         let mut frame: Value = serde_json::from_str(data).ok()?;
@@ -57,7 +80,37 @@ mod tests {
     const INPUT: &str = r#"{"status":"idle","afk":true,"since":10,"activities":[{"type":0,"application_id":"1234"},{"type":2,"application_id":123,"name":"Spotify"},{"type":4,"state":"hello"},{"type":7},null]}"#;
 
     fn rules() -> Rules {
-        Rules { hidden: [false; 6], block_list: false, exceptions: ids("123, 123\n42").unwrap() }
+        Rules { hidden: [false; 6], block_list: false, exceptions: ids("123, 123\n42").unwrap(), names: BTreeSet::new() }
+    }
+
+    #[test]
+    fn named_activities_include_unregistered_games_without_hiding_similar_titles() {
+        let r = Rules { names: names("Papers, Please\r\n  Café  \nCAFÉ\n").unwrap(), ..rules() };
+        assert!(r.enabled());
+        assert_eq!(r.names.len(), 2);
+        let frame = json!({"status":"online","activities":[
+            {"type":0,"name":"Papers, Please"},
+            {"type":0,"name":"Papers, Please 2"},
+            {"type":2,"name":"café","application_id":"15"},
+            {"type":4,"name":"Café"},
+            {"type":3,"state":"Café"}
+        ]});
+        let mut expected = frame.clone();
+        let items = expected["activities"].as_array_mut().unwrap();
+        items.remove(2);
+        items.remove(0);
+        assert_eq!(serde_json::from_str::<Value>(&r.filter(&frame.to_string()).unwrap()).unwrap(), expected);
+    }
+
+    #[test]
+    fn explicit_ids_take_precedence_over_names_and_invalid_edits_are_rejected() {
+        let r = Rules { names: names("spotify").unwrap(), ..rules() };
+        assert!(r.filter(INPUT).is_none());
+        assert!(Rules { block_list: true, ..r }.filter(INPUT).is_some());
+        assert!(names("hello\0world").is_err());
+        assert!(names(&"É".repeat(129)).is_err());
+        assert!(names(&(1..=501).map(|id| id.to_string()).collect::<Vec<_>>().join("\n")).is_err());
+        assert!(!Rules { names: names(" \n\t\n").unwrap(), ..rules() }.enabled());
     }
 
     #[test]

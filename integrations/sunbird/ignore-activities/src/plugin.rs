@@ -25,6 +25,8 @@ struct Options {
     block_list: bool,
     #[setting(key = "idsList", title = "Identifiants des applications", description = "Sépare les identifiants par des virgules ou des retours à la ligne. Liste locale commune aux comptes.", multiline, default = "")]
     ids: String,
+    #[setting(key = "hiddenNames", title = "Masquer des activités par nom", description = "Un nom exact par ligne, même pour les jeux sans identifiant. La casse est ignorée. Les identifiants explicitement autorisés restent prioritaires. Liste locale commune aux comptes.", multiline, default = "")]
+    names: String,
 }
 
 thread_local! {
@@ -35,10 +37,11 @@ fn configure(options: Options) -> Result<(), String> {
     let rules = Rules {
         hidden: [options.playing, options.streaming, options.listening, options.watching, false, options.competing],
         exceptions: rules::ids(&options.ids)?,
+        names: rules::names(&options.names)?,
         block_list: options.block_list,
     };
     ACTIVE.with_borrow_mut(|current| {
-        if !rules.hidden.contains(&true) && (!rules.block_list || rules.exceptions.is_empty()) {
+        if !rules.enabled() {
             *current = None;
         } else if let Some((_, active)) = current {
             *active = rules;
