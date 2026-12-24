@@ -35,7 +35,7 @@ type PanelContent = { title: string; sections: DisplaySection[]; };
 type FloatingPanel = { update(content: PanelContent): boolean; close(): boolean; };
 type DraftPlace = { accountId: string; channelId: string; };
 type ComposerPlace = { currentUserId?: string | null; channelId?: string | null; };
-type PickerButton = { remove?: () => void; };
+type PickerButton = { remove?: () => void; removeNative?: () => void; };
 
 interface Host {
     settings: { define(schema: {
@@ -72,6 +72,7 @@ interface Host {
         addComposerButton?(options: {
             label: string; icon: string; backpackId: string; backpackLabel: string; onPress(context?: ComposerPlace): void;
         }): () => void;
+        addGifAction?(options: { label: string; onPress(): void; }): () => void;
         copy?(text: string): void;
         openUrl?(url: string): void;
         toast?(text: string): void;
@@ -243,7 +244,8 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         void search(id, "", notice);
     }
 
-    function resultPages(favorites: readonly GifInput[], filter: SearchOption, query: string, valid: () => boolean, keepOpen: boolean, draft?: DraftPlace) {
+    function resultPages(favorites: readonly GifInput[], filter: SearchOption, query: string, valid: () => boolean,
+        keepOpen: boolean, draft?: DraftPlace, picker = false) {
         let term = query;
         let floatingQuery: string | undefined = query;
         let gifs = find(favorites, term, filter);
@@ -361,7 +363,9 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
                     const image = thumbnails ? sunbirdGifPreview(gif, 144, 96) : undefined;
                     if (image) sections.push(image);
                     const actions = [button(rowLabel(gif), () => preview(gif, offset))];
-                    if (floatingMode && sameDraft()) actions.push(button("Ajouter au brouillon", visible => { void addToDraft(gif, visible); }));
+                    if ((floatingMode || picker) && sameDraft()) {
+                        actions.push(button("Ajouter au brouillon", visible => { void addToDraft(gif, visible); }));
+                    }
                     sections.push({ type: "buttons", buttons: actions });
                 }
                 const navigation: Button[] = [];
@@ -407,7 +411,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         try {
             const rows = await readSunbirdNativeGifRows(reader, id, valid, maxSunbirdNativeFavoriteRows);
             if (!valid()) return;
-            if (rows) resultPages(rows.gifs, filter, query, valid, keepOpen === true, draft);
+            if (rows) resultPages(rows.gifs, filter, query, valid, keepOpen === true, draft, !!pickerDraft);
             else report("Impossible de vérifier les GIF favoris de ce compte.");
         } catch {
             if (valid()) report("Impossible de lire les GIF favoris Discord.");
@@ -423,22 +427,28 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
             mounted = undefined;
             if (previous) invalidate();
             try { previous?.remove?.(); } catch { }
+            try { previous?.removeNative?.(); } catch { }
             return;
         }
         if (mounted) return;
         const button: PickerButton = {};
         mounted = button;
+        function pick(context: ComposerPlace = {}) {
+            if (!active || mounted !== button || settings.betterGifPickerEnabled !== true || writing) return;
+            const id = resolveSunbirdCommandAccount(accountLocation, context);
+            const draft = id && draftPlace(id);
+            if (draft) void search(draft.accountId, "", notice, draft);
+        }
         try {
             button.remove = addPicker({
                 label: pickerLabel, icon: pickerIcon, backpackId: "BetterGifPicker", backpackLabel: pickerLabel,
-                onPress(context = {}) {
-                    if (!active || mounted !== button || settings.betterGifPickerEnabled !== true || writing) return;
-                    const id = resolveSunbirdCommandAccount(accountLocation, context);
-                    const draft = id && draftPlace(id);
-                    if (draft) void search(draft.accountId, "", notice, draft);
-                }
+                onPress: pick
             });
-        } catch { mounted = undefined; }
+        } catch { }
+        // The GIF context menu gives us the picker's native entry point, not its selected tab.
+        // The clicked GIF is intentionally ignored. Only the active account's favorites are shown.
+        try { button.removeNative = ui.addGifAction?.({ label: pickerLabel, onPress() { pick(); } }); } catch { }
+        if (!button.remove && !button.removeNative) mounted = undefined;
     }
 
     const removeCommand = registerCommand?.({
@@ -465,7 +475,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
     return {
         title: "FavoriteGifSearch",
         picker: addPicker && {
-            title: "BetterGifPicker", description: "Accède directement aux favoris depuis la barre de saisie ou Backpack.",
+            title: "BetterGifPicker", description: "Accède aux favoris depuis le menu d’un GIF, la barre de saisie ou Backpack.",
             refresh: refreshPicker
         },
         description: "Cherche par URL, chemin ou hôte parmi les favoris Discord disponibles.",

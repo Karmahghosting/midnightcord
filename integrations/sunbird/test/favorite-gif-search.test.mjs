@@ -60,6 +60,10 @@ function fixture(defaults, options = {}) {
             })
         },
         ui: {
+            ...(options.nativePicker && { addGifAction(spec) {
+                (calls.nativePicker ??= []).push(spec);
+                return () => { spec.removed = true; };
+            } }),
             ...(options.composer && {
                 addComposerButton(button) {
                     (calls.composer ??= []).push(button);
@@ -203,6 +207,47 @@ test("BetterGifPicker opens the active account's favorites independently of Favo
     assert.equal(f.calls.scopedReads.length, 2);
     f.unload();
     assert.equal(f.calls.composer[1].removed, true);
+});
+
+test("BetterGifPicker opens verified favorites directly from a native GIF menu and ignores the clicked GIF", async () => {
+    const f = fixture({}, { ...scopedDraftHost, composer: true, nativePicker: true, picker: { enabled: true } });
+    const native = f.calls.nativePicker[0];
+    assert.equal(native.label, "Mes GIF favoris");
+    native.onPress({ url: "https://example.invalid/untrusted.gif" });
+    await setImmediate();
+    assert.deepEqual(f.calls.scopedReads, [userId]);
+    assert.equal(f.calls.drafts.length, 0);
+    const add = action(f.calls.pages[0], "Ajouter au brouillon");
+    add.onPress();
+    add.onPress();
+    await setImmediate();
+    assert.deepEqual(f.calls.drafts, [{ accountId: userId, channelId, text: publicUrl + " " }]);
+    assert.equal(f.calls.pages[0].revoked, true);
+    f.set("betterGifPickerEnabled", false);
+    assert.equal(native.removed, true);
+    f.set("betterGifPickerEnabled", true);
+    native.onPress();
+    assert.equal(f.calls.scopedReads.length, 2);
+    f.unload();
+    assert.equal(f.calls.nativePicker[1].removed, true);
+});
+
+test("BetterGifPicker native context actions cannot insert a removed favorite or follow a switched account", async () => {
+    const f = fixture({}, { ...scopedDraftHost, composer: true, nativePicker: true, picker: { enabled: true, keepOpen: true } });
+    f.calls.nativePicker[0].onPress();
+    await setImmediate();
+    const panel = f.calls.panels[0];
+    f.read(async () => []);
+    const add = action(panel, "Ajouter au brouillon");
+    add.onPress();
+    await setImmediate();
+    assert.equal(panel.closed, false);
+    assert.equal(f.calls.drafts.length, 0);
+    f.switch(otherUser);
+    add.onPress();
+    await setImmediate();
+    assert.equal(panel.closed, true);
+    assert.equal(f.calls.drafts.length, 0);
 });
 
 test("BetterGifPicker only offers a scoped composer, closes by default and drops results after navigation", async () => {
