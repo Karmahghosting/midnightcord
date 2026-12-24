@@ -5,12 +5,12 @@ Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midn
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Midnightcord | 69 | 12 | 57 | 138 |
-| Hérités | 99 | 50 | 129 | 278 |
-| Total | 168 | 62 | 186 | 416 |
+| Hérités | 98 | 51 | 129 | 278 |
+| Total | 167 | 63 | 186 | 416 |
 
 La jauge de [midnightcord.fr](https://midnightcord.fr/) mesure la part des plugins dont au moins une fonction a été portée. Elle additionne les colonnes « Partiels identifiés » et « À vérifier » et divise le résultat par le total. Pour chaque nouveau portage, déplacer le plugin dans sa ligne d’origine et actualiser la ligne Total au même commit. Le site relit ce tableau automatiquement.
 
-Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 41 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 186 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
+Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 42 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 186 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
 
 Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cfa6391270ecad36af3d3023c07d3eed67bad42) contient 81 composants WASM. Chacun a réussi un cycle d’activation, de désactivation et de réactivation dans le simulateur Windows de Sunbird. Plusieurs plugins utilisent le même composant. Le nombre de composants ne sert donc pas au calcul de la jauge.
 
@@ -197,7 +197,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] VoiceMessages
 - [ ] VolumeBooster
 
-### Plugins hérités (99)
+### Plugins hérités (98)
 
 - [ ] AltKrispSwitch
 - [ ] AlwaysAnimate
@@ -215,7 +215,6 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] ConsoleJanitor
 - [ ] ConsoleShortcuts
 - [ ] CursorBuddy
-- [ ] CustomIdle
 - [ ] CustomRPC
 - [ ] CustomSounds
 - [ ] CustomStatusTimeouts
@@ -301,7 +300,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 
 ## Autres portages partiels
 
-Les quatre tableaux précédents détaillent 32 portages partiels. Les 30 autres figurent ci-dessous.
+Les quatre tableaux précédents détaillent 32 portages partiels. Les 31 autres figurent ci-dessous.
 
 - **BetterFolders** ([`70aa7011`](https://github.com/Karmahghosting/midnightcord/commit/70aa7011094c877c4835a16fc65dbfd8430b6014)) — Animation de la colonne incluse dans les sept réglages synchronisables sur autorisation. Le placement des icônes en haut du dossier et le maintien des icônes des serveurs restent à porter.
 - **BetterRoleContext** ([`14fed49`](https://github.com/Karmahghosting/midnightcord/commit/14fed49ab73e521c3a4ae5e7df2bf4166e8a20be)) — Accès depuis le serveur, le menu d’un membre, les réglages et Backpack. Filtrage des rôles et copie des identifiants même sans couleur. L’édition et le clic sur les pastilles de rôle restent dépendants du SDK.
@@ -333,3 +332,4 @@ Les quatre tableaux précédents détaillent 32 portages partiels. Les 30 autres
 - **WaitForSlot** ([`8c1b44d`](https://github.com/Karmahghosting/midnightcord/commit/8c1b44daff0df0506b66f32615e1cd401ece904d)) — Annulation dans le menu du salon. L’alerte expire après 15 secondes et revérifie l’accès au clic. L’entrée automatique, le son et l’interception du clic vocal restent indisponibles.
 - **VoiceButtons** ([module](voice-buttons.mts)) — Accès au MP existant d’un participant depuis son menu. Le menu du salon rejoint permet de couper son propre micro et son. Les boutons sur les lignes des membres et le contrôle audio des autres participants restent à porter.
 - **RandomVoice** ([module](random-voice.mts)) — Choix d’un salon vocal accessible du serveur actif selon sa capacité, les places libres et les participants. Ouverture via les réglages, Backpack ou un raccourci facultatif. Connexion directe et préférences amis, vidéo et stream à porter.
+- **CustomIdle** ([module](custom-idle/src/plugin.rs)) — Le module Windows peut désactiver le passage automatique en inactif ou définir un délai de 10 à 60 minutes. Les durées de 1 à 9 minutes et la confirmation du retour en ligne restent indisponibles.
