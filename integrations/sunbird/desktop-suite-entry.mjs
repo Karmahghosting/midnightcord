@@ -143,6 +143,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         native: phoenix.native,
         startupTimings: typeof phoenix.startupTimings === "function" ? phoenix.startupTimings.bind(phoenix) : undefined,
         fetchLoopback: typeof phoenix.fetchLoopback === "function" ? phoenix.fetchLoopback.bind(phoenix) : undefined,
+        fetchJsonStrict: typeof phoenix.fetchJsonStrict === "function" ? phoenix.fetchJsonStrict.bind(phoenix) : undefined,
         supportsFetchBytesUserAgent: phoenix.supportsFetchBytesUserAgent === true,
         discord: phoenix.discord,
         gateway: phoenix.gateway,
