@@ -7,5 +7,12 @@
 #[cfg(any(test, target_arch = "wasm32"))]
 mod rules;
 
+#[cfg(any(test, target_arch = "wasm32"))]
+#[path = "../../message-menu-scope.rs"]
+mod message_menu_scope;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod menu;
+
 #[cfg(target_arch = "wasm32")]
 include!("plugin.rs");

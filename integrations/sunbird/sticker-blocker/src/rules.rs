@@ -2,8 +2,9 @@
 
 use std::collections::BTreeSet;
 
+#[derive(Clone, Default)]
 pub struct Rules {
-    blocked: BTreeSet<u64>,
+    pub(crate) blocked: BTreeSet<u64>,
     details: bool,
 }
 
@@ -34,7 +35,7 @@ pub fn sticker_id(text: &str) -> Option<u64> {
 }
 
 impl Rules {
-    pub fn parse(input: &str, details: bool) -> Result<Option<Self>, &'static str> {
+    pub fn parse(input: &str, details: bool) -> Result<Self, &'static str> {
         if input.len() > 8192 {
             return Err("La liste des stickers dépasse 8 Kio.");
         }
@@ -43,7 +44,7 @@ impl Rules {
         for value in input.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()) {
             blocked.insert(sticker_id(value).ok_or("Identifiant de sticker invalide.")?);
         }
-        Ok((!blocked.is_empty()).then_some(Self { blocked, details }))
+        Ok(Self { blocked, details })
     }
 
     pub fn filter(
@@ -89,7 +90,7 @@ mod tests {
     use super::*;
 
     fn rules(details: bool) -> Rules {
-        Rules::parse(", 42, 42, 100\r\n101", details).unwrap().unwrap()
+        Rules::parse(", 42, 42, 100\r\n101", details).unwrap()
     }
 
     fn item(id: u64) -> Sticker {
@@ -98,7 +99,7 @@ mod tests {
 
     #[test]
     fn classic_empty_duplicate_and_invalid_ids() {
-        assert!(Rules::parse(" , \n, ", true).unwrap().is_none());
+        assert!(Rules::parse(" , \n, ", true).unwrap().blocked.is_empty());
         assert_eq!(rules(true).blocked, BTreeSet::from([42, 100, 101]));
         for invalid in ["0", "012", "+42", "1.5", "42x", "42, ?", "18446744073709551616"] {
             assert!(Rules::parse(invalid, false).is_err());
