@@ -51,9 +51,29 @@ pub fn signature(header: &str, body: &str) -> Option<String> {
     if header.is_empty() { Some(body.to_owned()) } else { Some(format!("{header} {body}")) }
 }
 
+pub fn append(text: &str, signature: &str) -> Option<String> {
+    if text.trim().is_empty() || signature.trim().is_empty() || text == signature
+        || text.strip_suffix(signature).is_some_and(|s| s.ends_with('\n'))
+        || text.encode_utf16().take(2001).count() + 1 + signature.encode_utf16().count() > 2000 {
+        return None;
+    }
+    Some(format!("{text}\n{signature}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_signature_is_idempotent_and_counts_utf16() {
+        let body = "> Bonsoir\n🌙";
+        assert_eq!(append("Salut", body).as_deref(), Some("Salut\n> Bonsoir\n🌙"));
+        assert_eq!(append("Salut\n> Bonsoir\n🌙", body), None);
+        assert_eq!(append(body, body), None);
+        assert_eq!(append(" \n", body), None);
+        assert!(append(&"🌙".repeat(999), "x").is_some());
+        assert!(append(&"🌙".repeat(999), "🌙").is_none());
+    }
 
     #[test]
     fn preserves_the_classic_prefix_and_optional_multiline_body() {

@@ -1,11 +1,13 @@
 /* Midnightcord port of Signature by Vendicated and contributors. */
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-use super::draft::{DraftScope, Session, signature};
+use super::draft::{DraftScope, Session, append, signature};
+use exports::sunbird::plugin::messages_handler::Verdict;
 use exports::sunbird::plugin::ui_handler::Event;
 use std::cell::{Cell, RefCell};
 use sunbird::plugin::{
     host::current_user,
+    messages::{SendHook, hook_send},
     settings::{Kind, Spec, SwitchSpec, Value, define, get},
     types::{Icon, Place},
     ui::{
@@ -17,6 +19,8 @@ use sunbird_sdk::Slot;
 
 const SHOW_ICON: &str = "signatureShowIcon";
 const START_ACTIVE: &str = "signatureActive";
+const AUTOMATIC: &str = "signatureAutomatic";
+const SEND: u32 = 5;
 const BODY: &str = "signatureName";
 const HEADER: &str = "signatureHeader";
 const PREVIEW: &str = "signaturePreview";
@@ -42,6 +46,7 @@ struct Preview {
 }
 
 thread_local! {
+    static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
     static NEXT_TAG: Cell<u32> = const { Cell::new(8) };
     static SESSION: RefCell<Session> = RefCell::default();
     static BUTTON: RefCell<Option<ComposerButton>> = const { RefCell::new(None) };
@@ -145,13 +150,23 @@ fn show(scope: DraftScope) {
     }
 }
 
+fn sync_hook() {
+    HOOK.with_borrow_mut(|hook| {
+        if matches!(get(AUTOMATIC), Value::Switch(true)) {
+            hook.get_or_insert_with(|| hook_send(SEND));
+        } else {
+            hook.take();
+        }
+    });
+}
+
 struct MidnightcordSignature;
 
 #[sunbird_sdk::plugin(
-    grants: [],
+    grants: [messages],
     platform: "desktop",
-    description: "Prévisualise et insère manuellement ta signature depuis le composeur.",
-    version: "0.1.0",
+    description: "Insère ta signature dans le composeur ou automatiquement à l’envoi, sur demande.",
+    version: "0.2.0",
     author: "Midnightcord, port de Signature par Vendicated et contributeurs",
     enabled: false,
     min_sunbird: "2026.12.11.0121",
@@ -172,17 +187,33 @@ impl Plugin for MidnightcordSignature {
                 description: None, kind: Kind::Text(">".to_owned()),
             },
             switch(SHOW_ICON, "Afficher le bouton dans le composeur"),
-            switch(START_ACTIVE, "Autoriser l’insertion manuelle au démarrage"),
+            switch(START_ACTIVE, "Activer la signature au démarrage"),
+            Spec {
+                key: AUTOMATIC.to_owned(), title: "Signer automatiquement à l’envoi (tous les comptes)".to_owned(),
+                description: Some("Même signature sur tous les comptes. Désactive la signature automatique du module JavaScript avant d’utiliser cette option.".to_owned()),
+                kind: Kind::Switch(SwitchSpec { default: false, holds: None }),
+            },
             Spec {
                 key: PREVIEW.to_owned(), title: "Prévisualiser la signature".to_owned(),
                 description: None, kind: Kind::Button(None),
             },
         ]);
+        sync_hook();
         refresh_composer();
         Ok(())
     }
 
+    fn send(tag: u32, text: String, place: Place) -> Verdict {
+        if tag != SEND || !matches!(get(AUTOMATIC), Value::Switch(true)) { return Verdict::Keep; }
+        let Some(scope) = foreground() else { return Verdict::Keep };
+        if !scope.can_insert() || paused(scope.account) || !scope.accepts(scope_for(scope.account, place), foreground()) {
+            return Verdict::Keep;
+        }
+        formatted().and_then(|body| append(&text, &body)).map_or(Verdict::Keep, Verdict::Replace)
+    }
+
     async fn setting_changed(key: String, _value: Value) {
+        if key == AUTOMATIC { sync_hook(); }
         PAGE.take();
         if key == START_ACTIVE { SESSION.with_borrow_mut(Session::clear); }
         refresh_composer();

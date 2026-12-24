@@ -1,6 +1,6 @@
 [package]
 name = "midnightcord-signature"
-description = "Midnightcord manual signature composer for the public Sunbird API"
+description = "Midnightcord signature composer with opt-in automatic insertion for Sunbird"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
