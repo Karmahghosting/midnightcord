@@ -10,7 +10,7 @@ import { parseProfileSetsArchive } from "./profile-sets-archive.mts";
 import { serverProfileSets } from "./profile-sets-server.mts";
 import {
     encodeProfileSetsImage, maxProfileSetsFileBytes, maxProfileSetsImageBytes, maxProfileSetsNameLength, maxProfileSetsPresets,
-    normalizeProfileSetsName, parseProfileSetsImport,
+    normalizeProfileSetsName, parseProfileSetsImport, readClassicProfileSets,
     profileSetsClassicExport, profileSetsNameKey, validateProfileSets, validateProfileSetsImage,
     type ProfileSetsImagePreset as ProfileSet
 } from "./profile-sets-import.mts";
@@ -56,6 +56,7 @@ export interface ProfileSetsHost {
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         showSheet?(options: Confirmation): Promise<number>;
         toast?(message: string): void;
+        copy?(text: string): void;
     };
     onAccountSwitch?(handler: (account: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
@@ -216,6 +217,7 @@ export function registerProfileSets(host: ProfileSetsHost, defaults?: { enabled?
                 ...presets.map(preset => button(preset.name, () => render(owner, presets, preset))),
                 ...(canCapture ? [button("Enregistrer mes images actuelles", () => render(owner, presets, undefined, "capture"))] : []),
                 button("Importer des profils Classic", () => importPresets(next)),
+                ...(ui.copy ? [button("Reprendre les textes d’un profil Classic", () => readProfileText(next))] : []),
                 button("Importer une archive SaveProfile", () => importPresets(next, true)),
                 ...(offerFile && presets.length ? [button("Exporter les profils d’images", () => exportPresets(next))] : [])
             ] });
@@ -307,6 +309,64 @@ export function registerProfileSets(host: ProfileSetsHost, defaults?: { enabled?
             render(owner, next, preset);
             notice(previous ? "Profil d’images actualisé." : "Images de profil enregistrées sur cet appareil.");
         }, "Impossible d’enregistrer les images actuelles de ton profil.");
+    }
+
+    // The global profile writer only accepts images. Keep these fields in the current
+    // view and let the user copy one reviewed field at a time into Discord.
+    function readProfileText(selected: View) {
+        if (fileDialogOpen || !ui.copy) return;
+        const copy = ui.copy.bind(ui);
+        run(selected, async isCurrent => {
+            let file: Uint8Array | null;
+            fileDialogOpen = true;
+            try { file = await chooseFile({ maxBytes: maxProfileSetsFileBytes }); }
+            finally { fileDialogOpen = false; }
+            if (!file) return;
+            const profiles: { name: string; fields: [string, string][] }[] = [];
+            try {
+                if (!isCurrent()) return;
+                for (const { images, row } of readClassicProfileSets(file) ?? []) {
+                    if (row.guildId != null || row.isGuildProfile === true) continue;
+                    const fields: [string, string][] = [];
+                    const field = (label: string, value: unknown, limit: number, multiline = false) => {
+                        if (typeof value !== "string" || !value.trim() || value.length > limit
+                            || /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u.test(multiline ? value.replace(/\n/g, "") : value)) return;
+                        fields.push([label, value]);
+                    };
+                    field("Nom affiché", row.globalName, 32);
+                    field("Bio", row.bio, 190, true);
+                    field("Pronoms", row.pronouns, 40);
+                    if (row.customStatus && typeof row.customStatus === "object" && !Array.isArray(row.customStatus)) {
+                        field("Statut personnalisé", (row.customStatus as Record<string, unknown>).text, 128);
+                    }
+                    if (fields.length) profiles.push({ name: images.name, fields });
+                }
+            } finally { file.fill(0); }
+            if (!profiles.length) return notice("Aucun texte de profil global compatible dans ce fichier Classic.");
+            const index = profiles.length === 1 ? 0 : await confirm({
+                title: "Reprendre un profil Classic", text: "Choisis le profil dont tu veux reprendre les textes.",
+                options: [...profiles.map(profile => profile.name), "Annuler"]
+            });
+            if (!isCurrent() || !Number.isInteger(index) || !profiles[index]) return;
+            const { name, fields } = profiles[index];
+            const sections: Section[] = [{ type: "text", text: "Copie les champs à coller dans Discord. Ces textes restent dans cet aperçu." }];
+            clear();
+            const page: View = view = { account: selected.account, presets: selected.presets };
+            const buttons: Button[] = fields.map(([label, text]) => {
+                sections.push({ type: "text", title: label, text });
+                return { label: "Copier · " + label, onPress() {
+                    if (!current(page)) return;
+                    try { copy(text); notice("Texte copié."); } catch { notice("Impossible de copier ce texte."); }
+                } };
+            });
+            buttons.push({ label: "Retour", onPress() { if (current(page)) render(page.account, page.presets); } });
+            sections.push({ type: "buttons", buttons });
+            try {
+                const handle = open({ title: name, sections, onClose() { if (view === page) view = undefined; } });
+                if (current(page)) page.handle = handle;
+                else handle.revoke();
+            } catch { if (current(page)) { clear(); notice("Impossible d’afficher les textes de ce profil."); } }
+        }, "Impossible de relire ce profil Classic.");
     }
 
     function importPresets(selected: View, mediaArchive = false) {

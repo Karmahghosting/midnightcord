@@ -37,6 +37,7 @@ const member = (account, fields = {}, status = 200) => ({ status, ok: status ===
 }) });
 
 function fixture(options = {}) {
+    const clipboard = [];
     const pages = [], choices = [], notices = [], gets = [], patches = [], guildPatches = [], writes = [], files = [], exports = [], downloads = [];
     const storage = options.storage ?? new Map();
     let actor = A, guild, visibleChannel = options.channel, define, onSwitch, dispose;
@@ -85,6 +86,7 @@ function fixture(options = {}) {
         ...(options.canCaptureBanner && { supportsDiscordBannerBytes: true }),
         settings: { define(schema) { define = schema; } },
         ui: {
+            ...(options.canCopy && { copy(text) { clipboard.push(text); } }),
             ...(!options.stock && { currentPlace: () => ({ currentUserId: actor, guildId: guild, channelId: visibleChannel }) }),
             supportsRevocablePageOnClose: true,
             ...((options.canRename || options.canCapture) && options.supportsNameInput !== false && { supportsRevocablePageInput: true }),
@@ -121,6 +123,7 @@ function fixture(options = {}) {
     }
     return {
         module, save: storage, pages, choices, gets, patches, guildPatches, writes, files, exports, downloads, notices, button, host,
+        clipboard,
         get settings() { return define; },
         open() { define.profileSetsOpen.onPress(); },
         openServer(id) { guild = id; define.profileSetsServerOpen.onPress(); },
@@ -144,6 +147,27 @@ function fixture(options = {}) {
 
     };
 }
+
+test("Classic text-only global presets are reviewed, never stored, and copied only for the current account", async () => {
+    const f = fixture({ canCopy: true });
+    const classic = file([
+        { name: "Serveur", guildId, globalName: "Local" },
+        { name: "Jour", globalName: "Clair", bio: "Ligne 1\nLigne 2", customStatus: { text: "En pause" }, pronouns: "mal\u202ein" }
+    ]);
+    f.onFile(() => classic);
+    f.open();
+    await f.press("Reprendre les textes d’un profil Classic");
+    assert.ok(classic.every(byte => byte === 0));
+    assert.deepEqual(f.clipboard, []);
+    await f.press("Copier · Nom affiché");
+    await f.press("Copier · Bio");
+    const stale = f.button("Copier · Statut personnalisé");
+    stale.onPress();
+    f.move(B);
+    stale.onPress();
+    assert.deepEqual(f.clipboard, ["Clair", "Ligne 1\nLigne 2", "En pause"]);
+    assert.deepEqual([...f.writes, ...f.gets, ...f.patches, ...f.guildPatches], []);
+});
 
 test("native server settings capture my own nickname and bio without touching my global profile", async () => {
     const f = fixture({ canCapture: true });
