@@ -136,6 +136,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     ReportServer: "reportServerEnabled",
     ReplaceGoogleSearch: "replaceGoogleSearchEnabled",
     ServerSearch: "serverSearchEnabled",
+    RandomVoice: "randomVoiceEnabled",
     VoiceButtons: "voiceButtonsEnabled",
     VoiceChannelSearch: "voiceChannelSearchEnabled",
     VoiceChatUtilities: "voiceChatUtilitiesEnabled",

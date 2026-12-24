@@ -128,6 +128,7 @@ import { registerUserMessagesPronouns } from "./user-messages-pronouns.mts";
 import { registerVcNarrator } from "./vc-narrator.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
+import { registerRandomVoice } from "./random-voice.mts";
 import { registerVoiceButtons } from "./voice-buttons.mts";
 import { registerVoiceChannelSearch } from "./voice-channel-search.mts";
 import { registerVoiceChatUtilities } from "./voice-chat-utilities.mts";
@@ -325,6 +326,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerUserMessagesPronouns(withMessage(host, "userMessagesPronounsEnabled", "header"),
             preferences.UserMessagesPronouns), "userMessagesPronounsEnabled"],
         [registerVcNarrator(host, vcNarratorLibrary, preferences.VcNarratorCustom)],
+        [registerRandomVoice(host, preferences.RandomVoice), "randomVoiceEnabled"],
         [registerVoiceButtons(host, preferences.VoiceButtons), "voiceButtonsEnabled"],
         [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch, channelNames.format), "voiceChannelSearchEnabled"],
         [registerVoiceJoinMessages(host, preferences.VoiceJoinMessages), "voiceJoinMessagesEnabled"],
