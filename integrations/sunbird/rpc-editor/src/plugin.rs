@@ -2,12 +2,12 @@
 
 use std::cell::RefCell;
 
-use editor::{Images, Rule, Rules, TAG};
+use editor::{Images, Rule, Rules, TAG, running};
 use exports::sunbird::plugin::gateway_send_handler::Verdict;
 use sunbird::plugin::{
     gateway_send::{SendHook, intercept},
     settings::{Choice, Kind, Select, Spec, SwitchSpec, Value, define, get},
-    ui::toast,
+    ui::{copy, toast},
 };
 use sunbird_sdk::SendOp;
 
@@ -27,9 +27,21 @@ const SMALL: &str = "newSmallImageText";
 const ASSETS: &str = "disableAssets";
 const TIMES: &str = "disableTimestamps";
 const APPLY: &str = "applyForSession";
+const DETECT: &str = "showDetectedApplications";
+const DETECTED: &str = "copyDetectedApplication";
 
 thread_local! {
-    static ACTIVE: RefCell<Option<(SendHook, Rules)>> = const { RefCell::new(None) };
+    static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<Rules>> = const { RefCell::new(None) };
+    static SEEN: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    static SHOWN: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn observe() -> Result<(), &'static str> {
+    if HOOK.with_borrow(Option::is_some) { return Ok(()); }
+    let hook = intercept(TAG, SendOp::PresenceUpdate.op()).map_err(|_| "Édition des activités indisponible sur ce client.")?;
+    HOOK.set(Some(hook));
+    Ok(())
 }
 
 fn count() -> usize {
@@ -81,6 +93,17 @@ fn settings(active: bool, total: usize) {
         ]);
     }
     specs.push(Spec {
+        key: DETECT.to_owned(), title: "Afficher les applications détectées".to_owned(),
+        description: Some("Liste les applications des dernières activités envoyées par ce client, hors Spotify. Lance l’application avant d’actualiser.".to_owned()),
+        kind: Kind::Button(None),
+    });
+    SHOWN.with_borrow(|shown| for (index, (id, name)) in shown.iter().enumerate() {
+        specs.push(Spec {
+            key: format!("{DETECTED}{index}"), title: format!("Copier l’identifiant de {name}"),
+            description: Some(id.clone()), kind: Kind::Button(None),
+        });
+    });
+    specs.push(Spec {
         key: APPLY.to_owned(),
         title: if active { "Suspendre les règles" } else { "Appliquer pour cette session" }.to_owned(),
         description: Some("Modifier un réglage ou redémarrer le client suspend les règles. Les activités synchronisées comme Spotify restent intactes.".to_owned()),
@@ -111,8 +134,8 @@ fn apply() -> Result<(), String> {
         rules.push(rule);
     }
     let rules = Rules::new(rules)?;
-    let hook = intercept(TAG, SendOp::PresenceUpdate.op()).map_err(|_| "Édition des activités indisponible sur ce client.")?;
-    ACTIVE.set(Some((hook, rules)));
+    observe()?;
+    ACTIVE.set(Some(rules));
     settings(true, total);
     Ok(())
 }
@@ -135,6 +158,7 @@ struct MidnightcordRPCEditor;
 )]
 impl Plugin for MidnightcordRPCEditor {
     async fn init() -> Result<(), String> {
+        let _ = observe();
         settings(false, 1);
         let total = count();
         if total > 1 { settings(false, total); }
@@ -142,6 +166,19 @@ impl Plugin for MidnightcordRPCEditor {
     }
 
     async fn setting_pressed(key: String) {
+        if key == DETECT {
+            SHOWN.set(SEEN.with_borrow(Clone::clone));
+            settings(ACTIVE.with_borrow(Option::is_some), count());
+            if SHOWN.with_borrow(Vec::is_empty) { toast("Aucune application détectée depuis le démarrage du module."); }
+            return;
+        }
+        if let Some(index) = key.strip_prefix(DETECTED).and_then(|index| index.parse::<usize>().ok()) {
+            if let Some((id, name)) = SHOWN.with_borrow(|shown| shown.get(index).cloned()) {
+                copy(&id);
+                toast(&format!("Identifiant de {name} copié."));
+            }
+            return;
+        }
         if key != APPLY { return; }
         if pause() { return toast("Règles suspendues pour les prochaines activités."); }
         match apply() {
@@ -157,8 +194,9 @@ impl Plugin for MidnightcordRPCEditor {
     }
 
     fn gateway_send(tag: u32, op: u32, data: String) -> Verdict {
+        if let Some(found) = running(tag, op, &data) { SEEN.set(found); }
         ACTIVE.with_borrow(|active| {
-            active.as_ref().and_then(|(_, rules)| rules.replacement(tag, op, &data))
+            active.as_ref().and_then(|rules| rules.replacement(tag, op, &data))
                 .map_or(Verdict::Keep, Verdict::Replace)
         })
     }

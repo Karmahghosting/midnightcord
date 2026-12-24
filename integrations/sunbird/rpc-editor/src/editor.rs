@@ -190,14 +190,17 @@ impl Images {
     }
 }
 
+fn snowflake(id: &str) -> bool {
+    (17..=20).contains(&id.len()) && !id.starts_with('0')
+        && id.bytes().all(|byte| byte.is_ascii_digit()) && id.parse::<u64>().is_ok()
+}
+
 impl Rule {
     pub fn new(
         application: &str, kind: &str, fields: [String; 3], hide_times: bool, mut images: Images, stream: &str,
     ) -> Result<Self, &'static str> {
         let application = application.trim();
-        if !(17..=20).contains(&application.len()) || application.starts_with('0')
-            || !application.bytes().all(|byte| byte.is_ascii_digit()) || application.parse::<u64>().is_err()
-        {
+        if !snowflake(application) {
             return Err("Indique un identifiant d’application de 17 à 20 chiffres.");
         }
         let category = match kind {
@@ -307,6 +310,27 @@ impl Rules {
         let replacement = serde_json::to_string(&body).ok()?;
         (replacement.len() <= MAX_BODY).then_some(replacement)
     }
+}
+
+const MAX_DETECTED: usize = 8;
+const SPOTIFY: u64 = 16 | 32;
+
+pub(crate) fn running(tag: u32, op: u32, data: &str) -> Option<Vec<(String, String)>> {
+    if tag != TAG || op != 3 || data.len() > MAX_BODY { return None; }
+    let body: Value = serde_json::from_str(data).ok()?;
+    let mut found: Vec<(String, String)> = Vec::new();
+    for activity in body.get("activities")?.as_array()? {
+        let flags = activity.get("flags").and_then(Value::as_u64).unwrap_or(0);
+        let (Some(id), Some(name)) = (
+            activity.get("application_id").and_then(Value::as_str),
+            activity.get("name").and_then(Value::as_str),
+        ) else { continue };
+        if flags & SPOTIFY == SPOTIFY || !snowflake(id) || !plain(name) || name.is_empty()
+            || found.iter().any(|(known, _)| known == id) { continue; }
+        found.push((id.to_owned(), name.to_owned()));
+        if found.len() == MAX_DETECTED { break; }
+    }
+    Some(found)
 }
 
 #[cfg(test)]
@@ -597,5 +621,26 @@ mod tests {
         assert!(body.to_string().len() < MAX_BODY);
         assert!(rule.replacement(TAG, 3, &body.to_string()).is_none());
         assert!(rule.replacement(TAG, 3, &" ".repeat(MAX_BODY + 1)).is_none());
+    }
+
+    #[test]
+    fn running_lists_detected_applications_without_spotify_or_invalid_entries() {
+        let frame = json!({ "status": "online", "activities": [
+            { "name": "Demo", "application_id": APP, "type": 0, "flags": 3 },
+            { "name": "Spotify", "application_id": OTHER, "type": 2, "flags": 48 },
+            { "name": "Demo encore", "application_id": APP, "type": 0 },
+            { "name": "Statut", "type": 4 },
+            { "name": "Faux", "application_id": "0123", "type": 0 },
+            { "name": "Lien https://exemple.test", "application_id": "111111111111111113", "type": 0 },
+            { "name": "Autre", "application_id": "111111111111111114", "type": 3 }
+        ] }).to_string();
+        assert_eq!(running(TAG, 3, &frame).unwrap(), vec![
+            (APP.to_owned(), "Demo".to_owned()),
+            ("111111111111111114".to_owned(), "Autre".to_owned()),
+        ]);
+        assert_eq!(running(TAG, 3, r#"{"activities":[]}"#), Some(vec![]));
+        assert_eq!(running(TAG, 4, &frame), None);
+        assert_eq!(running(TAG + 1, 3, &frame), None);
+        assert_eq!(running(TAG, 3, "{}"), None);
     }
 }
