@@ -15,6 +15,14 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{Api, Event};
 
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+enum Reply {
+    #[choice(value = "displayText", label = "Indiquer que le message est masqué")]
+    Placeholder,
+    #[choice(value = "hideReply", label = "Masquer la citation et garder la réponse")]
+    Hidden,
+}
+
 #[derive(sunbird_sdk::Settings)]
 struct Options {
     #[setting(
@@ -27,6 +35,8 @@ struct Options {
     included: String,
     #[setting(key = "guildBlackList", title = "Exclure ces serveurs (identifiants)", default = "")]
     excluded: String,
+    #[setting(key = "blockedReplyDisplay", title = "Réponses à une personne masquée", default = Reply::Placeholder)]
+    reply: Reply,
 }
 
 const CREATE: u32 = 1;
@@ -35,8 +45,9 @@ const HISTORY: u32 = 3;
 
 struct Active {
     rules: Rules,
+    reply: Reply,
     _events: [Subscription; 2],
-    _history: Interceptor,
+    _history: [Interceptor; 4],
 }
 
 thread_local! {
@@ -51,16 +62,20 @@ fn configure(options: Options) -> Result<(), String> {
     FILTER.with_borrow_mut(|current| {
         if let Some(active) = current {
             active.rules = rules;
+            active.reply = options.reply;
             return Ok(());
         }
         let all = Filter { channel: None, guild: None, author: None };
         *current = Some(Active {
             rules,
+            reply: options.reply,
             _events: [
                 intercept(CREATE, Event::MessageCreate.name(), all).map_err(|e| e.name().to_owned())?,
                 intercept(UPDATE, Event::MessageUpdate.name(), all).map_err(|e| e.name().to_owned())?,
             ],
-            _history: intercept_responses(HISTORY, &Route { method: Some(Method::Get), endpoint: Api::Messages.into() }),
+            _history: [Api::Messages, Api::Message, Api::Pins, Api::Search].map(|api| {
+                intercept_responses(HISTORY, &Route { method: Some(Method::Get), endpoint: api.into() })
+            }),
         });
         Ok(())
     })
@@ -84,7 +99,8 @@ fn conceal(message: &Message) {
     }
 }
 
-fn apply(rules: &Rules, message: &Message, owner: u64, channel: u64, guild: Option<u64>, created: bool) -> Verdict {
+fn apply(active: &Active, message: &Message, owner: u64, channel: u64, guild: Option<u64>, created: bool) -> Verdict {
+    let rules = &active.rules;
     if channel == 0 || message.channel() != Some(channel)
         || guild.zip(message.guild()).is_some_and(|(outer, inner)| outer != inner)
         || !rules.enabled_in(message.guild().or(guild))
@@ -97,8 +113,17 @@ fn apply(rules: &Rules, message: &Message, owner: u64, channel: u64, guild: Opti
         conceal(message);
     } else if let Some(reference) = message.referenced()
         && reference.channel() == Some(channel) && hidden(&reference)
+        && reference.guild().zip(message.guild().or(guild)).is_none_or(|(a, b)| a == b)
     {
         conceal(&reference);
+        let json = message.json();
+        let kind = json.get("type").and_then(|v| v.unsigned());
+        if active.reply == Reply::Hidden && rules::detachable(kind, message.reply_to(), reference.id())
+            && json.set("type", "0")
+        {
+            json.remove("referenced_message");
+            json.remove("message_reference");
+        }
     }
     Verdict::Keep
 }
@@ -130,18 +155,24 @@ impl Plugin for MidnightcordClientSideBlock {
             else { return Verdict::Keep };
         FILTER.with_borrow(|current| {
             let Some(active) = current else { return Verdict::Keep };
-            apply(&active.rules, &message, owner, channel, payload.guild(), tag == CREATE)
+            apply(active, &message, owner, channel, payload.guild(), tag == CREATE)
         })
     }
 
     async fn discord_rewrite_response(tag: u32, request: Request, status: u16, body: &Body) -> Option<Response> {
         if tag != HISTORY || request.method != Method::Get || status != 200 { return None; }
         let owner = account()?;
-        let channel = request.channel?;
         FILTER.with_borrow(|current| {
             let Some(active) = current else { return };
-            for message in body.messages().into_iter().take(100) {
-                apply(&active.rules, &message, owner, channel, request.guild, false);
+            for message in body.messages().into_iter().take(500) {
+                // Guild-wide search has no channel in the route. Require
+                // each result to confirm its own server before using it.
+                let channel = request.channel.or_else(|| {
+                    if request.guild.is_some() && message.guild() == request.guild { message.channel() } else { None }
+                });
+                if let Some(channel) = channel && account() == Some(owner) {
+                    apply(active, &message, owner, channel, request.guild, false);
+                }
             }
         });
         None

@@ -2,6 +2,12 @@
 
 use std::collections::BTreeSet;
 
+// Never detach a thread starter or a forwarded message. A partial reply
+// can still have its nested text concealed without changing its type.
+pub fn detachable(kind: Option<u64>, target: Option<u64>, reference: Option<u64>) -> bool {
+    kind == Some(19) && target.is_some_and(|id| id != 0 && reference == Some(id))
+}
+
 pub struct Rules {
     users: BTreeSet<u64>,
     excluded: BTreeSet<u64>,
@@ -52,6 +58,17 @@ mod tests {
     const SECOND: &str = "223456789012345678";
     const ID: u64 = 123456789012345678;
     const GUILD: u64 = 223456789012345678;
+
+    #[test]
+    fn detach_only_verified_reply_previews_and_keep_the_actual_message() {
+        assert!(detachable(Some(19), Some(ID), Some(ID)));
+        for kind in [None, Some(0), Some(21)] {
+            assert!(!detachable(kind, Some(ID), Some(ID)));
+        }
+        for target in [None, Some(0), Some(ID + 1)] {
+            assert!(!detachable(Some(19), target, Some(ID)));
+        }
+    }
 
     #[test]
     fn exact_manual_ids_ignore_self_and_unknown_authors() {
