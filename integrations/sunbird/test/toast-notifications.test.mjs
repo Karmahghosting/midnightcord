@@ -198,6 +198,36 @@ test("DND is opt-in and follows only successful events for the active account an
     f.streaming(true);
 });
 
+test("reply titles show only the locally approved author of the exact same-channel reference", async t => {
+    const f = fixture(t);
+    f.channel(dm, 1);
+    f.set("toastNotificationsEnabled", true);
+    const reply = async (n, fields = {}) => {
+        const event = f.message(n, dm, null, {
+            type: 19, message_reference: { channel_id: dm, message_id: String(first) },
+            referenced_message: { channel_id: dm, id: String(first), author: { id: other, username: "Camille" },
+                content: "Contenu cité privé", ...fields }
+        });
+        await f.push({ ...event, type: 19 });
+        return f.notices.at(-1).title;
+    };
+    await reply(1);
+    assert.ok(!Object.hasOwn(f.queries.at(-1).rows[0], "replyAuthor"));
+    f.set("toastNotificationsPreview", true);
+    await reply(2);
+    assert.ok(!Object.hasOwn(f.queries.at(-1).rows[0], "replyAuthor"));
+    f.set("toastNotificationsReplyTitle", true);
+    assert.match(await reply(3), /Synthetic author répond à Camille/u);
+    assert.ok(!JSON.stringify(f.queries).includes("Contenu cité privé"));
+    for (const [i, fields] of [
+        { channel_id: group }, { id: String(first + 1n) }, { guild_id: guild }, { flags: 64 },
+        { deleted: true }, { redacted: true }, { author: { username: "https://example.invalid/" } }
+    ].entries()) assert.doesNotMatch(await reply(4 + i, fields), /répond à/u);
+    f.set("toastNotificationsPreview", false);
+    assert.doesNotMatch(await reply(12), /Camille/u);
+    assert.ok(!Object.hasOwn(f.queries.at(-1).rows[0], "replyAuthor"));
+});
+
 test("adds only exact in-cache location names to existing banners when both local choices are enabled", async t => {
     const f = fixture(t, { notifyFor: room });
     f.set("toastNotificationsEnabled", true);

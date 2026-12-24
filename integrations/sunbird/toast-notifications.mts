@@ -37,6 +37,7 @@ type Settings = {
     toastNotificationsChannels: string;
     toastNotificationsPreview: boolean;
     toastNotificationsContextTitle: boolean;
+    toastNotificationsReplyTitle: boolean;
 };
 type Setting<T> = {
     type: T extends string ? "text" : T extends number ? "number" : "switch";
@@ -48,7 +49,7 @@ type Setting<T> = {
 type Bounds = { min: number; max: number; };
 type NumberSetting = Setting<number> & Bounds & { writable: true; };
 type Incoming = { id?: unknown; channel_id?: unknown; guild_id?: unknown; type?: unknown; author?: { id?: unknown; }; };
-type Cached = { type: unknown; author: unknown; body: unknown; channelName?: unknown; guildName?: unknown; };
+type Cached = { type: unknown; author: unknown; body: unknown; channelName?: unknown; guildName?: unknown; replyAuthor?: unknown; };
 type Destination = { scope: MessageLogPlace; id: string; author: string; type: number; };
 type Session = { session_id?: string; status?: string; };
 type Presence = Session & { user?: { id?: string; }; sessions?: Session[]; };
@@ -56,7 +57,7 @@ type StreamState = {
     isStreaming(account: string): boolean;
     onStreamerChange(handler: () => void): () => void;
 };
-type CacheRead = { preview?: boolean; location?: boolean; navigation?: boolean; };
+type CacheRead = { preview?: boolean; location?: boolean; navigation?: boolean; reply?: boolean; };
 
 interface Host {
     settings: { define(schema: { [K in keyof Settings]: Settings[K] extends number ? NumberSetting : Setting<Settings[K]> } & {
@@ -134,12 +135,30 @@ const verifiedNavigationChannel = `AND (
     (?4 = '' AND COALESCE(JSON_TYPE(channel.doc, '$.hidden'), 'null') IN ('null', 'false'))
     OR (${guildChannelLocation})
 )`;
-const readExactMessage = (includeLocation: boolean, navigation = false) => `,
+// Use only the reply snapshot already attached to this message. Never request
+// another message, access a different channel or project the quoted content.
+const replyName = "COALESCE(JSON_EXTRACT(message.doc, '$.referenced_message.author.global_name'), JSON_EXTRACT(message.doc, '$.referenced_message.author.username'))";
+const replyTitle = `,
+    CASE WHEN ?8 = 'preview' AND JSON_EXTRACT(message.doc, '$.type') = 19
+        AND JSON_EXTRACT(message.doc, '$.referenced_message.channel_id') = ?3
+        AND COALESCE(JSON_EXTRACT(message.doc, '$.message_reference.channel_id'), ?3) = ?3
+        AND COALESCE(JSON_EXTRACT(message.doc, '$.message_reference.guild_id'), ?4) = ?4
+        AND COALESCE(JSON_EXTRACT(message.doc, '$.referenced_message.guild_id'), ?4) = ?4
+        AND JSON_TYPE(message.doc, '$.referenced_message.id') = 'text'
+        AND JSON_EXTRACT(message.doc, '$.message_reference.message_id') = JSON_EXTRACT(message.doc, '$.referenced_message.id')
+        AND COALESCE(JSON_TYPE(message.doc, '$.referenced_message.deleted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(message.doc, '$.referenced_message.deleted_at'), 'null') = 'null'
+        AND COALESCE(JSON_TYPE(message.doc, '$.referenced_message.redacted'), 'null') IN ('null', 'false')
+        AND (JSON_TYPE(message.doc, '$.referenced_message.flags') IS NULL OR (JSON_TYPE(message.doc, '$.referenced_message.flags') = 'integer'
+            AND (JSON_EXTRACT(message.doc, '$.referenced_message.flags') & ${nonVisibleLogMessageFlags}) = 0))
+        AND LENGTH(${replyName}) BETWEEN 1 AND 100 THEN ${replyName} END AS replyAuthor`;
+
+const readExactMessage = (includeLocation: boolean, navigation = false, reply = false) => `,
 message AS (SELECT ${logCacheDocument} AS doc FROM messages WHERE k = ?5)
 SELECT JSON_EXTRACT(channel.doc, '$.type') AS type,
     CASE WHEN ?8 = 'preview' AND LENGTH(${authorName}) <= 200 THEN ${authorName} END AS author,
     CASE WHEN ?8 = 'preview' AND JSON_TYPE(message.doc, '$.content') = 'text'
-        AND LENGTH(JSON_EXTRACT(message.doc, '$.content')) <= ${maxSource} THEN JSON_EXTRACT(message.doc, '$.content') END AS body${includeLocation ? exactLocation : ""}
+        AND LENGTH(JSON_EXTRACT(message.doc, '$.content')) <= ${maxSource} THEN JSON_EXTRACT(message.doc, '$.content') END AS body${includeLocation ? exactLocation : ""}${reply ? replyTitle : ""}
 FROM scope CROSS JOIN channel CROSS JOIN message
 WHERE JSON_EXTRACT(message.doc, '$.id') = ?6 AND JSON_EXTRACT(message.doc, '$.author.id') = ?7
     AND JSON_EXTRACT(message.doc, '$.channel_id') = ?3 AND COALESCE(JSON_EXTRACT(message.doc, '$.guild_id'), ?4) = ?4
@@ -228,6 +247,7 @@ export function registerToastNotifications(
         toastNotificationsChannels: setting("text", "Afficher aussi ces salons de serveur (identifiants Discord)", defaultIds(defaults.notifyFor)),
         toastNotificationsPreview: setting("switch", "Afficher un aperçu du message sur cet appareil", false),
         toastNotificationsContextTitle: setting("switch", "Indiquer le salon dans le titre des bannières avec aperçu", false),
+        toastNotificationsReplyTitle: setting("switch", "Indiquer à qui le message répond dans les bannières avec aperçu", false),
         toastNotificationsExample: {
             type: "button", title: "Afficher un exemple de bannière",
             onPress() { if (foreground()) display(title, "Ceci est un exemple de notification Midnightcord."); }
@@ -322,21 +342,21 @@ export function registerToastNotifications(
         } catch { }
     }
 
-    async function readCached(scope: MessageLogPlace, id: string, author: string, { preview, location, navigation }: CacheRead) {
+    async function readCached(scope: MessageLogPlace, id: string, author: string, { preview, location, navigation, reply }: CacheRead) {
         const args = logScopeArgs(scope, true);
         if (!args) return;
         const parameters = [...args, logCacheKey(scope.channelId, id), id, author, preview ? "preview" : ""];
         const channelScope = scope.guildId === null ? verifiedPrivateLogChannel : verifiedLogChannel;
         if (location && scope.guildId !== null) {
             try {
-                const rows = await sql<Cached>(channelScope + readExactMessage(true), ...parameters,
+                const rows = await sql<Cached>(channelScope + readExactMessage(true, false, reply), ...parameters,
                     scope.guildId.padStart(20, "0"), logCacheKey(scope.guildId, scope.accountId));
                 return rows.length === 1 ? rows[0] : undefined;
             } catch {
                 // Older caches can still provide the original banner without location metadata.
             }
         }
-        const rows = await sql<Cached>(channelScope + readExactMessage(false, navigation), ...parameters);
+        const rows = await sql<Cached>(channelScope + readExactMessage(false, navigation, reply), ...parameters);
         if (rows.length === 1) return rows[0];
     }
 
@@ -363,7 +383,7 @@ export function registerToastNotifications(
             && settings.toastNotificationsEnabled === true && foreground(channel) === owner && !paused(owner);
         const include = settings.toastNotificationsPreview === true;
         const includeLocation = include && guild != null && settings.toastNotificationsContextTitle === true;
-        const options = { preview: include, location: includeLocation };
+        const options = { preview: include, location: includeLocation, reply: include && type === 19 && settings.toastNotificationsReplyTitle === true };
         const scope = { accountId: owner, guildId: guild ?? null, channelId: channel };
         try {
             if (friends && !guildMatch) {
@@ -389,7 +409,9 @@ export function registerToastNotifications(
             const label = preview && safePreview(author, 60);
             const channelLabel = preview && includeLocation && settings.toastNotificationsContextTitle === true ? safeLocationName(message.channelName) : "";
             const guildLabel = channelLabel ? safeLocationName(message.guildName) : "";
-            display([source, label, channelLabel && "#" + channelLabel, guildLabel].filter(Boolean).join(" · "), preview || "Discord",
+            const recipient = label && options.reply && settings.toastNotificationsReplyTitle === true && safeLocationName(message.replyAuthor);
+            const sender = recipient ? label + " répond à " + recipient : label;
+            display([source, sender, channelLabel && "#" + channelLabel, guildLabel].filter(Boolean).join(" · "), preview || "Discord",
                 { scope, id, author: authorId, type });
         } catch { }
         finally { if (pending.get(key) === ticket) pending.delete(key); }
