@@ -15,6 +15,7 @@ type Switch = { type: "switch"; title: string; default: boolean; onChange(): voi
 type Text = { type: "text"; title: string; default: string; maxLength: number; onChange(): void; };
 type Settings = {
     voiceJoinMessagesEnabled: Switch;
+    voiceJoinMessagesInline?: Switch;
     voiceJoinMessagesSameRoom: Switch;
     voiceJoinMessagesShowMembers: Switch;
     voiceJoinMessagesShowMemberCount: Switch;
@@ -23,6 +24,7 @@ type Settings = {
 };
 type Values = {
     readonly voiceJoinMessagesEnabled: boolean;
+    readonly voiceJoinMessagesInline?: boolean;
     readonly voiceJoinMessagesSameRoom: boolean;
     readonly voiceJoinMessagesShowMembers: boolean;
     readonly voiceJoinMessagesShowMemberCount: boolean;
@@ -41,6 +43,7 @@ type Defaults = {
 type Signal = "ready" | "guildCreate" | "guildDelete" | "voiceStateUpdate" | "voiceStateUpdateBatch";
 interface Host {
     settings: { define(schema: Settings): Values; };
+    messages?: { addLocal?(channel: string, text: string, options: { author: string; }): string; };
     stores?: MessageLogStores;
     gateway?: Partial<Record<Signal, unknown>>;
     hook?(signal: unknown, handler: { after(payload: unknown, ok: boolean): void; }): void;
@@ -175,13 +178,21 @@ function participantSummary(count: number, labels: string[], showCount: boolean)
     return members ? " Avec " + members + (labels.length < count ? " et d’autres personnes." : ".") : "";
 }
 
+// Unlike plain toasts, local messages pass through Discord's Markdown parser.
+// Avoid turning a nickname into a mention, disguised link or formatting instruction.
+function plainLabel(raw: string) {
+    return raw.replace(/([\\`*_~|[\]<>])/gu, "\\$1")
+        .replace(/([@.:])/gu, "$1\u200b");
+}
+
 export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, now = Date.now) {
     const { ui, gateway, stores } = host;
+    const addLocal = host.messages?.addLocal?.bind(host.messages);
     if (gateway?.ready == null || gateway.guildCreate == null || gateway.guildDelete == null || gateway.voiceStateUpdate == null
         || typeof host.hook !== "function" || typeof stores?.sql !== "function" || typeof ui.currentPlace !== "function"
-        || typeof ui.toast !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+        || (!addLocal && typeof ui.toast !== "function") || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const where = ui.currentPlace.bind(ui);
-    const toast = ui.toast.bind(ui);
+    const toast = ui.toast?.bind(ui);
     const hook = host.hook.bind(host);
     const sql = stores.sql.bind(stores);
     let active = true;
@@ -196,6 +207,10 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
             type: "switch", title, default: defaults.enabled === true && defaults.friendDirectMessages !== false
                 && !!parseVoiceJoinFriends(allowedDefault) && !!parseVoiceJoinFriends(ignoredDefault), onChange: refresh
         },
+        ...(addLocal && toast && { voiceJoinMessagesInline: {
+            type: "switch" as const, title: "Afficher les arrivées dans le MP ouvert, uniquement sur cet appareil", default: true,
+            onChange: refresh
+        } }),
         voiceJoinMessagesSameRoom: {
             type: "switch", title: "Afficher aussi les arrivées dans mon propre vocal", default: defaults.friendDirectMessagesSelf === true, onChange: refresh
         },
@@ -313,10 +328,23 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
             const latest = roster && participantsInRoom(state, joined);
             const unchanged = detailsEpoch === detailsTicket && roster && latest && latest.size === roster.size
                 && [...latest].every(id => roster.has(id));
-            const details = unchanged ? participantSummary(roster.size, participantLabels(room.participantNames, requestedNames),
-                settings.voiceJoinMessagesShowMemberCount) : "";
-            const destination = roomName ? "« " + roomName + " »" : room.roomType === 13 ? "une scène" : "un salon vocal";
-            toast(friendName + " a rejoint " + destination + "." + details);
+            const names = unchanged ? participantLabels(room.participantNames, requestedNames) : [];
+            function announcement(format: (label: string) => string) {
+                const details = unchanged && roster ? participantSummary(roster.size, names.map(format),
+                    settings.voiceJoinMessagesShowMemberCount) : "";
+                const destination = roomName ? "« " + format(roomName) + " »" : room.roomType === 13 ? "une scène" : "un salon vocal";
+                return format(friendName) + " a rejoint " + destination + "." + details;
+            }
+            if (addLocal && settings.voiceJoinMessagesInline !== false) {
+                try {
+                    addLocal(expected.dm.channelId, announcement(plainLabel), { author: "Midnightcord · Vocal" });
+                    return;
+                } catch {
+                    // Some desktop builds expose addLocal before MESSAGE_CREATE is available.
+                    if (!stillJoining()) return;
+                }
+            }
+            toast?.(announcement(label => label));
         } catch { }
         finally { if (state.pending === ticket) state.pending = undefined; }
     }
@@ -419,5 +447,5 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
     host.onAccountSwitch(accountId => { selectedAccount = accountId; readyAccount = undefined; refresh(); });
     host.onUnload(() => { active = false; readyAccount = undefined; refresh(); });
 
-    return { title: "VoiceJoinMessages", description: "Signale les arrivées vocales vérifiées de l’ami dont le DM est affiché.", refresh };
+    return { title: "VoiceJoinMessages", description: "Signale localement les arrivées vocales vérifiées de l’ami dont le MP est affiché.", refresh };
 }

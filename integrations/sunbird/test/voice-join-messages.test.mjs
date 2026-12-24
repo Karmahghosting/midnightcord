@@ -19,7 +19,7 @@ const key = (first, second) => first.padStart(20, "0") + ":" + second.padStart(2
 const voice = (user, room) => ({ guild_id: server, user_id: user, channel_id: room });
 const ready = { user: { id: account } };
 
-function fixture(t, options = {}) {
+function fixture(t, options = {}, messages) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     for (const table of ["meta", "relationships", "guilds", "members", "channels"]) {
@@ -56,6 +56,7 @@ function fixture(t, options = {}) {
     const handlers = new Map(), toasts = [], reads = [], settings = {};
     let beforeRead, onSwitch, onUnload, schema, currentAccount = account, currentChannel = dm;
     const module = registerVoiceJoinMessages({
+        messages,
         ui: {
             currentPlace: () => ({ currentUserId: currentAccount, channelId: currentChannel }),
             toast: value => toasts.push(value)
@@ -94,6 +95,49 @@ function fixture(t, options = {}) {
         }
     };
 }
+
+test("a local-only row replaces the toast for an observed friend in the exact open DM", async t => {
+    const rows = [];
+    const f = fixture(t, {}, { addLocal(...args) { rows.push(args); return "local-id"; } });
+    await f.start();
+    await f.update(friend, channel);
+    await f.update(friend, channel);
+    assert.deepEqual(rows, [[dm, "Mina a rejoint « Salon vocal ». Personne d’autre dans ce salon.", { author: "Midnightcord · Vocal" }]]);
+    assert.deepEqual(f.toasts, []);
+    f.set("voiceJoinMessagesInline", false);
+    await f.start();
+    await f.update(friend, channel);
+    assert.equal(rows.length, 1);
+    assert.equal(f.toasts.length, 1);
+});
+
+test("Markdown in cached names cannot turn the local row into a link or mention", async t => {
+    const rows = [];
+    const f = fixture(t, {}, { addLocal(_id, text) { rows.push(text); } });
+    f.direct({ recipients: [{ id: friend, global_name: "@everyone" }] });
+    f.room({ name: "[click](https://example.invalid)" });
+    f.member(other, { nick: "**mod**" });
+    await f.start([voice(other, channel)]);
+    await f.update(friend, channel);
+    assert.equal(rows.length, 1);
+    assert.doesNotMatch(rows[0], /@everyone|https:\/\/|\*\*mod\*\*/u);
+    assert.match(rows[0], /click/u);
+    assert.match(rows[0], /mod/u);
+});
+
+test("a missing native message handler falls back to one toast and revoked DM access never emits", async t => {
+    let attempts = 0;
+    const f = fixture(t, {}, { addLocal() { attempts++; throw Error("unavailable"); } });
+    await f.start();
+    await f.update(friend, channel);
+    assert.equal(attempts, 1);
+    assert.equal(f.toasts.length, 1);
+    await f.update(friend, null);
+    f.hold(() => f.navigate(secondRoom));
+    await f.update(friend, channel);
+    assert.equal(attempts, 1);
+    assert.equal(f.toasts.length, 1);
+});
 
 test("VoiceJoinMessages only announces a verified visible friend joining a voice channel", async t => {
     const f = fixture(t);
