@@ -391,9 +391,9 @@ test("the full current portable schema fits the bounded companion envelope", () 
 
 test("restores and exports the Classic role message intensity independently of activation", () => {
     const original = { RoleColorEverywhere: { enabled: true, colorChatMessages: false, reactorsList: true, messageSaturation: 40 } };
-    assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: original }), { RoleColorEverywhere: { messageSaturation: 40 } });
+    assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: original }), { RoleColorEverywhere: { reactorsList: true, messageSaturation: 40 } });
     assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: original }, { includeLocalRoleColor: true }),
-        { RoleColorEverywhere: { enabled: true, colorChatMessages: false, messageSaturation: 40 } });
+        { RoleColorEverywhere: { enabled: true, colorChatMessages: false, reactorsList: true, messageSaturation: 40 } });
     for (const invalid of [-10, 45, 110, "50"]) {
         assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: { RoleColorEverywhere: { messageSaturation: invalid } } }), {});
     }
