@@ -2450,7 +2450,7 @@ test("the native role and stream actions use the account-bound reader after acti
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(calls, ["/guilds/" + guildId + "/roles", "/streams/" + streamKey + "/preview"]);
     assert.equal(f.privatePages.at(-1).sections[0].url, stream);
-    assert.equal(f.privatePages.at(-1).sections[0].width, 512);
+    assert.equal(f.privatePages.at(-1).sections[0].width, 1280);
 
     openCompactBackpackTools(f).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.BetterRoleContext, plugins.BetterRoleContext);

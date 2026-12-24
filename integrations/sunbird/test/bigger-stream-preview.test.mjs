@@ -16,6 +16,7 @@ const otherGuild = "823456789012345678";
 const hash = "b1C21D21aa110032";
 const key = `guild:${guild}:${channel}:${owner}`;
 const initialPlace = { currentUserId: account, channelId: channel, guildId: guild };
+const roomContext = { ...initialPlace, target: "channel", id: channel };
 const context = { target: "user", id: owner, userId: owner, currentUserId: account };
 const voice = (id, room = channel, server = guild, selfStream = true) => ({
     user_id: id, channel_id: room, ...(server === null ? {} : { guild_id: server }), self_stream: selfStream
@@ -25,7 +26,7 @@ const reply = (url = urlFor(), status = 200) => ({ status, ok: status === 200, t
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture(defaults, place = { ...initialPlace }) {
-    let menu, settingsSpec, switchAccount, unload, read = () => reply();
+    let menu, roomMenu, settingsSpec, switchAccount, unload, read = () => reply();
     let removed = 0, time = 10;
     const calls = [], notices = [], pages = [], events = {};
     const settings = {};
@@ -41,7 +42,11 @@ function fixture(defaults, place = { ...initialPlace }) {
             currentPlace: () => ({ ...place }),
             supportsPageImages: true,
             supportsRevocablePageOnClose: true,
-            addMenuAction(spec) { menu = spec; return () => { removed++; }; },
+            addMenuAction(spec) {
+                if (spec.target === "channel") roomMenu = spec;
+                else menu = spec;
+                return () => { removed++; };
+            },
             openRevocablePage(spec) {
                 const page = { ...spec, revoked: false };
                 pages.push(page);
@@ -55,7 +60,7 @@ function fixture(defaults, place = { ...initialPlace }) {
     };
     const module = registerBiggerStreamPreview(host, defaults, () => time);
     return {
-        host, module, menu, calls, notices, pages, place, events,
+        host, module, menu, roomMenu, calls, notices, pages, place, events,
         get removed() { return removed; },
         enable(value) {
             settings.biggerStreamPreviewEnabled = value;
@@ -99,7 +104,54 @@ test("the opt-in native user action uses the exact verified account and joined v
     f.press();
     await flush();
     assert.deepEqual(f.calls, [[account, `/streams/${key}/preview`]]);
-    assert.deepEqual(f.pages[0].sections, [{ type: "image", url, width: 512, height: 288 }]);
+    assert.deepEqual(f.pages[0].sections, [{ type: "image", url, width: 1280, height: 720 }]);
+});
+
+test("the channel menu shows the sole stream only in the joined foreground channel", async () => {
+    const f = fixture({ enabled: true });
+    assert.equal(f.roomMenu.visible(roomContext), false);
+    f.observeRoom();
+    for (const mismatch of [{ currentUserId: otherAccount }, { guildId: otherGuild }, { channelId: otherChannel }, { id: otherChannel }]) {
+        assert.equal(f.roomMenu.visible({ ...roomContext, ...mismatch }), false);
+    }
+    assert.equal(f.roomMenu.visible(roomContext), true);
+    f.events.voice(voice(otherOwner));
+    f.roomMenu.onPress(roomContext);
+    assert.deepEqual(f.calls, []);
+    f.events.voice(voice(otherOwner, null));
+    assert.equal(f.roomMenu.visible(roomContext), true);
+    f.roomMenu.onPress(roomContext);
+    await flush();
+    assert.deepEqual(f.calls, [[account, `/streams/${key}/preview`]]);
+    assert.equal(f.pages.length, 1);
+});
+
+test("the room selector loads only the chosen stream and drops stale or cancelled selections", async () => {
+    for (const scenario of ["selected", "cancelled", "stop", "account", "unload"]) {
+        const f = fixture({ enabled: true });
+        f.observeRoom();
+        f.events.voice({ ...voice(otherOwner), member: { user: { id: otherOwner, username: "test_user" } } });
+        assert.equal(f.roomMenu.visible(roomContext), false);
+        const barrier = Promise.withResolvers();
+        const otherKey = `guild:${guild}:${channel}:${otherOwner}`;
+        let offered;
+        f.host.ui.choose = ({ options }) => { offered = options; return barrier.promise; };
+        f.handle(() => reply(urlFor(otherKey)));
+        assert.equal(f.roomMenu.visible(roomContext), true);
+        f.roomMenu.onPress(roomContext);
+        assert.deepEqual(offered, ["Utilisateur " + owner, "@test_user"]);
+        assert.deepEqual(f.calls, []);
+        if (scenario === "stop") {
+            f.events.voice(voice(otherOwner, channel, guild, false));
+            f.events.voice(voice(otherOwner));
+        }
+        if (scenario === "account") f.switched(otherAccount);
+        if (scenario === "unload") f.unload();
+        barrier.resolve(scenario === "cancelled" ? -1 : 1);
+        await flush();
+        assert.deepEqual(f.calls, scenario === "selected" ? [[account, `/streams/${otherKey}/preview`]] : []);
+        assert.equal(f.pages.length, f.calls.length);
+    }
 });
 
 test("uses a call key only for a matching direct call and treats a bounded batch as one witnessed room", async () => {
@@ -194,7 +246,7 @@ test("only the current page can be dismissed and a stream stop revokes its previ
     assert.equal(f.menu.visible(context), false);
     f.unload();
     f.unload();
-    assert.equal(f.removed, 1);
+    assert.equal(f.removed, 2);
 });
 
 test("a stale action cannot open a newly observed stream after a stop or account change", async () => {

@@ -7,11 +7,11 @@
 import { isSnowflake } from "./portable-settings.mjs";
 
 type Place = { accountId: string; guildId: string | null; channelId: string; };
-type Voice = { userId: string; guildId: string | null; channelId: string | null; streaming: boolean; };
-type Stream = { seen: number; };
+type Voice = { userId: string; guildId: string | null; channelId: string | null; streaming: boolean; username?: string; };
+type Stream = { seen: number; username?: string; };
 type Room = { place: Place; streaming: Map<string, Stream>; };
 type Selection = { room: Room; owner: string; stream: Stream; };
-type Menu = { target: string; id: string; currentUserId?: string | null; userId?: string; };
+type Menu = { target: string; id: string; currentUserId?: string | null; userId?: string; channelId?: string; guildId?: string; };
 type Page = { revoke(): void; };
 
 interface Host {
@@ -30,8 +30,9 @@ interface Host {
         supportsPageImages?: true;
         supportsRevocablePageOnClose?: true;
         addMenuAction?(options: {
-            target: "user"; label: string; visible(context: Menu): boolean; onPress(context: Menu): void;
+            target: "user" | "channel"; label: string; visible(context: Menu): boolean; onPress(context: Menu): void;
         }): (() => void);
+        choose?(options: { title: string; options: string[]; }): Promise<number>;
         openRevocablePage?(options: {
             title: string; sections: { type: "image"; url: string; width: number; height: number; }[]; onClose(): void;
         }): Page;
@@ -54,7 +55,10 @@ function voiceState(value: unknown): Voice | undefined {
     const row = record(value);
     if (!row || !isSnowflake(row.user_id) || (row.channel_id !== null && !isSnowflake(row.channel_id))
         || (row.guild_id != null && !isSnowflake(row.guild_id))) return;
-    return { userId: row.user_id, channelId: row.channel_id, guildId: row.guild_id ?? null, streaming: row.self_stream === true };
+    const user = record(record(row.member)?.user);
+    const username = user?.id === row.user_id && typeof user.username === "string" && /^[a-z0-9._]{2,32}$/.test(user.username)
+        ? user.username : undefined;
+    return { userId: row.user_id, channelId: row.channel_id, guildId: row.guild_id ?? null, streaming: row.self_stream === true, username };
 }
 
 function samePlace(before: Place, after: Place | undefined) {
@@ -92,6 +96,8 @@ export function registerBiggerStreamPreview(host: Host, defaults: { enabled?: bo
     let trackedAccount: string | null | undefined;
     let room: Room | undefined;
     let offered: Selection | undefined;
+    let offeredRoom: Selection[] | undefined;
+    let choosing: object | undefined;
     let page: { ticket: object; selection: Selection; view: Page; } | undefined;
     let reading = false;
     const settings = host.settings.define({
@@ -121,6 +127,7 @@ export function registerBiggerStreamPreview(host: Host, defaults: { enabled?: bo
     function clearRoom() {
         room = undefined;
         offered = undefined;
+        offeredRoom = choosing = undefined;
         closePage();
     }
 
@@ -148,14 +155,17 @@ export function registerBiggerStreamPreview(host: Host, defaults: { enabled?: bo
                 continue;
             }
             const stream = room.streaming.get(voice.userId);
-            if (stream && fresh(stream.seen, time)) stream.seen = time;
+            if (stream && fresh(stream.seen, time)) {
+                stream.seen = time;
+                stream.username = voice.username ?? stream.username;
+            }
             else {
                 if (room.streaming.size >= maxStreams) {
                     for (const [owner, snapshot] of room.streaming) {
                         if (!fresh(snapshot.seen, time)) room.streaming.delete(owner);
                     }
                 }
-                if (room.streaming.size < maxStreams) room.streaming.set(voice.userId, { seen: time });
+                if (room.streaming.size < maxStreams) room.streaming.set(voice.userId, { seen: time, username: voice.username });
             }
         }
     }
@@ -189,7 +199,7 @@ export function registerBiggerStreamPreview(host: Host, defaults: { enabled?: bo
             if (!url) { toast(failure); return; }
             const ticket = {};
             const view = open({
-                title, sections: [{ type: "image", url, width: 512, height: 288 }],
+                title, sections: [{ type: "image", url, width: 1280, height: 720 }],
                 onClose() { if (page?.ticket === ticket) page = undefined; }
             });
             if (current(selection)) page = { ticket, selection, view };
@@ -201,6 +211,50 @@ export function registerBiggerStreamPreview(host: Host, defaults: { enabled?: bo
         }
     }
 
+    function roomStreams(context: Menu) {
+        const place = syncRoom();
+        if (!place || !room || context.target !== "channel" || context.currentUserId !== place.accountId
+            || context.id !== place.channelId || (context.channelId != null && context.channelId !== place.channelId)
+            || (context.guildId != null && context.guildId !== place.guildId)) return;
+        const streams: Selection[] = [];
+        for (const [owner, stream] of room.streaming) {
+            if (fresh(stream.seen, now())) streams.push({ room, owner, stream });
+        }
+        if (streams.length === 1 || (streams.length && ui.choose)) return streams;
+    }
+
+    async function chooseStream(options: Selection[]) {
+        if (choosing || reading) return;
+        if (options.length === 1) return read(options[0]);
+        if (!ui.choose) return;
+        const ticket = choosing = {};
+        try {
+            const index = await ui.choose({
+                title: "Choisir un partage d’écran",
+                options: options.map(({ owner, stream }) => stream.username ? "@" + stream.username : "Utilisateur " + owner)
+            });
+            const selected = Number.isSafeInteger(index) ? options[index] : undefined;
+            if (choosing === ticket && selected && current(selected)) await read(selected);
+        } catch { /* The picker may close during navigation. */ }
+        finally { if (choosing === ticket) choosing = undefined; }
+    }
+
+    const removeRoomMenu = ui.addMenuAction({
+        target: "channel",
+        label: "Agrandir un partage de ce salon",
+        visible(context) {
+            offeredRoom = roomStreams(context);
+            return !!offeredRoom;
+        },
+        onPress(context) {
+            const before = offeredRoom;
+            offeredRoom = undefined;
+            const after = roomStreams(context);
+            if (!before || !after || before.length !== after.length
+                || before.some((entry, i) => entry.stream !== after[i].stream || entry.room !== after[i].room)) return;
+            void chooseStream(before);
+        }
+    });
     const removeMenu = ui.addMenuAction({
         target: "user",
         label: "Agrandir l’aperçu du partage",
@@ -213,7 +267,10 @@ export function registerBiggerStreamPreview(host: Host, defaults: { enabled?: bo
             offered = undefined;
             const fromClick = selected(context);
             if (fromMenu && fromClick && fromMenu.room === fromClick.room && fromMenu.owner === fromClick.owner
-                && fromMenu.stream === fromClick.stream) void read(fromMenu);
+                && fromMenu.stream === fromClick.stream) {
+                choosing = undefined;
+                void read(fromMenu);
+            }
         }
     });
     host.on(gateway.voiceStateUpdate, event => {
@@ -241,6 +298,7 @@ export function registerBiggerStreamPreview(host: Host, defaults: { enabled?: bo
         active = false;
         clearRoom();
         removeMenu();
+        removeRoomMenu();
     });
     return { title: "BiggerStreamPreview", description: "Agrandit l’aperçu du partage d’une personne dans le salon vocal ouvert." };
 }
