@@ -19,7 +19,7 @@ function context(content = short, overrides = {}) {
     };
 }
 
-function fixture({ enabled = true, without } = {}) {
+function fixture({ enabled = true, without, player } = {}) {
     const place = { currentUserId: actor, channelId: channel, guildId: guild };
     const state = { account: actor, button: undefined, menuRemoved: false };
     const urls = [], events = {}, pages = [], notices = [];
@@ -47,6 +47,7 @@ function fixture({ enabled = true, without } = {}) {
                 return page;
             },
             toast(text) { notices.push(text); },
+            openOfficialPlayer: player,
             openUrl(url) { urls.push(url); }
         },
         gateway: { messageUpdate: "update", messageDelete: "delete", messageDeleteBulk: "bulk" },
@@ -67,6 +68,38 @@ function fixture({ enabled = true, without } = {}) {
         unload() { unload(); }
     };
 }
+
+test("the private SDK player gets only the confirmed video ID and timestamp, without a browser URL", () => {
+    const calls = [];
+    const f = fixture({ without: "openUrl", player: async (...args) => { calls.push(args); return true; } });
+    f.state.button.onPress();
+    assert.equal(f.pages[0].sections.some(row => row.type === "buttons"), false);
+    f.submit(short + "?t=1m12s&si=ignored");
+    assert.deepEqual(calls, []);
+    f.press();
+    f.press();
+    assert.deepEqual(calls, [[actor, "youtube", id, 72]]);
+    f.show(context(short + "?start=82"));
+    f.press(1);
+    assert.deepEqual(calls[1], [actor, "youtube", id, 0]);
+    assert.deepEqual(f.urls, []);
+});
+
+test("refusal, missing player processes and stale accounts cannot open a browser instead", async () => {
+    for (const failed of [false, true]) {
+        let calls = 0;
+        const f = fixture({ player: async () => { calls++; if (failed) throw new Error(); return false; } });
+        f.show();
+        f.press();
+        await Promise.resolve();
+        assert.equal(f.notices.length, 1);
+        f.show();
+        f.switchTo(other);
+        f.press();
+        assert.equal(calls, 1);
+        assert.deepEqual(f.urls, []);
+    }
+});
 
 test("opt-in server button opens a native preview, browser opens on one explicit click only", () => {
     const f = fixture({ enabled: false });

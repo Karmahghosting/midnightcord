@@ -34,6 +34,7 @@ interface Host {
         supportsRevocablePageOnClose?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): { revoke(): void; };
         openUrl?(address: string): void;
+        openOfficialPlayer?(account: string, provider: "youtube", id: string, startSeconds: number): Promise<boolean>;
         toast?(text: string): void;
     };
     gateway?: { messageUpdate?: unknown; messageDelete?: unknown; messageDeleteBulk?: unknown; };
@@ -111,14 +112,15 @@ export function registerYoutubePlayer(host: Host, defaults: { enabled?: boolean;
     const { ui, discord, gateway } = host;
     if (typeof ui?.currentPlace !== "function" || typeof ui.addServerListButton !== "function"
         || typeof ui.openRevocablePage !== "function" || ui.supportsRevocablePageOnClose !== true
-        || ui.supportsRevocablePageInput !== true || typeof ui.openUrl !== "function"
+        || ui.supportsRevocablePageInput !== true || (typeof ui.openOfficialPlayer !== "function" && typeof ui.openUrl !== "function")
         || typeof discord?.foregroundUser !== "function" || typeof host.onUnload !== "function"
         || typeof host.onAccountSwitch !== "function") return;
     const foreground = discord.foregroundUser.bind(discord);
     const place = ui.currentPlace.bind(ui);
     const addButton = ui.addServerListButton.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
-    const launch = ui.openUrl.bind(ui);
+    const player = typeof ui.openOfficialPlayer === "function" ? ui.openOfficialPlayer.bind(ui) : undefined;
+    const launch = !player && typeof ui.openUrl === "function" ? ui.openUrl.bind(ui) : undefined;
     let account: string | null | undefined;
     let active = true;
     let offered: View | undefined;
@@ -158,14 +160,25 @@ export function registerYoutubePlayer(host: Host, defaults: { enabled?: boolean;
             close();
             return false;
         }
-        function visit(item?: Video) {
+        async function visit(item?: Video) {
             if (!current()) return;
             close();
+            if (ownerOf(view.source) !== view.owner) return;
+            if (player) {
+                if (!item) return;
+                try {
+                    if (await player(view.owner, "youtube", item.id, item.seconds)) return;
+                } catch { }
+                if (ownerOf(view.source) === view.owner) ui?.toast?.("Le lecteur YouTube de Sunbird est occupé ou indisponible.");
+                return;
+            }
             const path = item ? "watch?v=" + item.id + (item.seconds ? "&t=" + item.seconds + "s" : "") : "";
-            try { launch(home + path); } catch { ui?.toast?.("Impossible d’ouvrir YouTube dans le navigateur."); }
+            try { launch?.(home + path); } catch { ui?.toast?.("Impossible d’ouvrir YouTube dans le navigateur."); }
         }
         const sections: Section[] = [
-            { type: "text", text: "Lecture dans le navigateur. Les liens ne conservent que l’identifiant de la vidéo et la position de départ." }
+            { type: "text", text: player
+                ? "Le lecteur YouTube s’ouvre dans une fenêtre privée de Sunbird. Choisis la vidéo et sa position de départ."
+                : "Lecture dans le navigateur. Les liens ne conservent que l’identifiant de la vidéo et la position de départ." }
         ];
         for (const item of view.videos) {
             const buttons: Button[] = [{ label: "Lire depuis le début", onPress: () => visit({ id: item.id, seconds: 0 }) }];
@@ -178,7 +191,8 @@ export function registerYoutubePlayer(host: Host, defaults: { enabled?: boolean;
                 const item = video(text, true);
                 if (!item) return ui?.toast?.("Lien YouTube ou identifiant de vidéo invalide.");
                 show({ owner: view.owner, videos: [item] });
-            } }, { type: "buttons", buttons: [{ label: "Ouvrir l’accueil YouTube", onPress: () => visit() }] });
+            } });
+            if (launch) sections.push({ type: "buttons", buttons: [{ label: "Ouvrir l’accueil YouTube", onPress: () => visit() }] });
         }
         try {
             const handle = open({ title: "YouTube", sections, onClose() { if (page === panel) page = undefined; } });
@@ -238,7 +252,9 @@ export function registerYoutubePlayer(host: Host, defaults: { enabled?: boolean;
     host.onUnload(() => { active = false; refresh(); removeMenu?.(); });
     return {
         title: "youtubePlayer",
-        description: "Ouvre YouTube depuis la barre des serveurs ou lis une vidéo à la position du lien dans le navigateur.",
+        description: player
+            ? "Ouvre le lecteur YouTube de Sunbird depuis la barre des serveurs ou le menu d’un message."
+            : "Ouvre YouTube depuis la barre des serveurs ou lis une vidéo à la position du lien dans le navigateur.",
         refresh
     };
 }
