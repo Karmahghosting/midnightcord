@@ -143,6 +143,7 @@ interface ReceivedGifSlot {
     viewerId: string;
     offset: number;
     memberId?: string;
+    onConfirmed(): void;
 }
 
 function gifSearchKey(value: string) {
@@ -2167,6 +2168,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
             const result = await nativeImport.addOne({ accountId, valid: isCurrent, maySettleReceipt: stillLinked }, reviewed);
             if (!isCurrent()) return;
+            if (result === "added" || result === "already-present") source.onConfirmed();
             if (result === "added") toast("GIF ajouté aux favoris Discord.");
             else if (result === "already-present") toast("Ce GIF est déjà dans vos favoris Discord.");
             else if (result === "reserved") toast("Un ajout de ce GIF a déjà été tenté. Vérifiez vos favoris Discord.");
@@ -2244,7 +2246,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }
     }
 
-    function showGifs(teamId: string, pageTitle: string, offset: number, back: () => void, options: GifBrowseOptions = {}, query = "") {
+    function showGifs(teamId: string, pageTitle: string, offset: number, back: () => void, options: GifBrowseOptions = {}, query = "", compareOnReturn = false) {
         const { memberId, viewerId, history = [], exportCollection, team } = options;
         const linked = session;
         const accountId = linked?.accountId;
@@ -2261,15 +2263,29 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         let nativeMatches: Set<string> | undefined;
         let comparing = false;
         let missingOnly = false;
+        const fromOthers = (gif: GifPage["items"][number]) => Boolean(viewerId && gif.memberId !== viewerId
+            && (!memberId || gif.memberId === memberId) && (!team || team.members.some(member => member.id === gif.memberId)));
+
+        async function compareReceived(result: GifPage, valid: () => boolean) {
+            if (!reader || !accountId || !viewerId || !canShowTools || !usesForegroundUser
+                || linked?.link.cloud?.accountId !== accountId || !valid()) return false;
+            const received = new Set(result.items.filter(fromOthers).map(gif => gif.url));
+            if (!received.size) return false;
+            const rows = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+            if (!valid() || !rows) return false;
+            const matches = new Set(rows.gifs.map(gif => gif.url).filter(url => received.has(url)));
+            if (matches.size) importLedger?.confirmObserved(accountId, matches);
+            nativeMatches = matches;
+            return true;
+        }
 
         function render(result: GifPage, query: string, expectedView: number, quickInsert = options.quickInsert === true): Page {
             const current = () => active && bound() && view === expectedView && displayedView === expectedView;
             const draft = openedDraft && foregroundDraft(openedDraft.accountId)?.channelId === openedDraft.channelId ? openedDraft : undefined;
             const browseOptions = { ...options, draft: openedDraft ?? null, quickInsert };
-            const reopen = () => showGifs(teamId, pageTitle, offset, back, browseOptions, query);
+            let recheck = false;
+            const reopen = () => showGifs(teamId, pageTitle, offset, back, browseOptions, query, recheck);
             const navigation: Button[] = [{ label: "Retour", onPress: back }];
-            const fromOthers = (gif: GifPage["items"][number]) => Boolean(viewerId && gif.memberId !== viewerId
-                && (!memberId || gif.memberId === memberId) && (!team || team.members.some(member => member.id === gif.memberId)));
             if (canShowTools && reader && accountId && viewerId && result.items.some(fromOthers)
                 && linked?.link.cloud?.accountId === accountId && usesForegroundUser) {
                 navigation.push({
@@ -2279,13 +2295,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                         if (!valid() || comparing) return;
                         comparing = true;
                         try {
-                            const rows = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+                            const verified = await compareReceived(result, valid);
                             if (!valid()) return;
-                            if (!rows) return toast("Impossible de vérifier vos favoris Discord.");
-                            const received = new Set(result.items.filter(fromOthers).map(gif => gif.url));
-                            const matches = new Set(rows.gifs.map(gif => gif.url).filter(url => received.has(url)));
-                            if (matches.size) importLedger?.confirmObserved(accountId, matches);
-                            nativeMatches = matches;
+                            if (!verified) return toast("Impossible de vérifier vos favoris Discord.");
                             void open(async resultView => render(result, query, resultView, quickInsert), bound);
                         } catch {
                             if (valid()) toast("Impossible de vérifier vos favoris Discord.");
@@ -2394,7 +2406,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                     const image = supportsImages ? sunbirdGifPreview(gif) : undefined;
                     const matched = nativeMatches?.has(gif.url) && fromOthers(gif);
                     const favorite = !matched && canAddFavorite && viewerId && gif.memberId !== viewerId && normalizeSunbirdGifRows([gif]).gifs[0]?.src
-                        ? { teamId, viewerId, offset: result.offset + index, memberId } : undefined;
+                        ? { teamId, viewerId, offset: result.offset + index, memberId, onConfirmed() { recheck = true; } } : undefined;
                     const findMessage = !favorite && !matched && canShowTools && fromOthers(gif)
                         && typeof host.stores?.sql === "function" && typeof host.ui.openUrl === "function" && usesForegroundUser;
                     const quickUrl = quickInsert && draft ? normalizeSunbirdGifRows([{ url: gif.url }]).gifs[0]?.url : undefined;
@@ -2422,6 +2434,11 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
         void open(async resultView => {
             const result = await client.getSharedGifs(teamId, { offset, limit, memberId });
+            if (compareOnReturn) {
+                // Acknowledgement alone does not prove that the GIF is still in the picker.
+                const valid = () => active && view === resultView && writeBound() && currentAccount() === accountId;
+                try { await compareReceived(result, valid); } catch { /* The page remains usable without native matches. */ }
+            }
             return render(result, query, resultView);
         }, bound, thumbnails ? pageTitle : undefined);
     }

@@ -2838,6 +2838,21 @@ test("a delayed favorites comparison cannot repopulate another account or a dism
     });
 });
 
+test("returning after a confirmed manual add refreshes only exact native matches without another write", async t => {
+    for (const present of [true, false]) {
+        const reads = [];
+        const f = receivedFavoriteFixture({ readFavorites: async id => { reads.push(id); return present ? [gif] : []; } });
+        t.after(f.unload);
+        await f.preview();
+        assert.deepEqual(reads, []);
+        await f.press("Ajouter aux favoris Discord");
+        await f.press("Revenir aux GIF");
+        assert.deepEqual(reads, [account]);
+        assert.equal(f.writes.length, 1);
+        assert.ok(f.button(present ? "Lune · Roxas · ★ Favori Discord" : "Lune · Roxas"));
+    }
+});
+
 test("adds exactly one rechecked received GIF to the native favorites with a foreground writer and no automatic imports", async t => {
     const f = receivedFavoriteFixture();
     t.after(f.unload);
