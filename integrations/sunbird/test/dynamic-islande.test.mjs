@@ -292,6 +292,137 @@ test("uses scoped voice and Spotify activity, with live share timing and stale c
     f.unload();
 });
 
+test("expanded calls run only explicit native actions and follow confirmed voice state in both directions", async () => {
+    const actions = [];
+    let floating;
+    const f = fixture({ enabled: true }, host => {
+        floating = attachFloatingPanels(host);
+        host.discord = { foregroundUser: () => owner, async voice(action) { actions.push(action); } };
+    });
+    registerPrivacyShield(f.host, {}, f.island);
+    f.emit("voice", ownVoice({ self_mute: false, self_deaf: false }));
+    const [panel] = floating;
+    const buttons = () => panel.current.sections.flatMap(section => section.buttons ?? []);
+    assert.deepEqual(buttons().map(button => button.label), ["Développer"]);
+    floatingButton(panel, "Développer").onPress();
+    assert.deepEqual(buttons().map(button => button.label), ["Réduire", "Couper le micro", "Couper le son", "Quitter l’appel"]);
+    assert.ok(buttons().every(button => button.icon?.startsWith("<svg")));
+    assert.equal(floatingButton(panel, "Quitter l’appel").danger, true);
+    assert.deepEqual(actions, []);
+    const mute = floatingButton(panel, "Couper le micro");
+    mute.onPress();
+    mute.onPress();
+    await setImmediate();
+    mute.onPress();
+    assert.deepEqual(actions, ["toggleMute"]);
+    assert.equal(panel.current.sections[0].text, "Connecté en vocal");
+    f.emit("voice", ownVoice({ self_mute: true }));
+    assert.equal(panel.current.sections[0].text, "Micro coupé");
+    floatingButton(panel, "Réactiver le micro").onPress();
+    await setImmediate();
+    f.emit("voice", ownVoice({ self_mute: false }));
+    floatingButton(panel, "Couper le son").onPress();
+    await setImmediate();
+    f.emit("voice", ownVoice({ self_deaf: true }));
+    assert.equal(panel.current.sections[0].text, "Son coupé");
+    floatingButton(panel, "Réactiver le son").onPress();
+    await setImmediate();
+    f.emit("voice", ownVoice({ self_deaf: false }));
+    const leave = floatingButton(panel, "Quitter l’appel");
+    leave.onPress();
+    await setImmediate();
+    assert.equal(panel.open, true);
+    f.emit("voice", ownVoice({ channel_id: null }));
+    assert.equal(panel.open, false);
+    leave.onPress();
+    assert.deepEqual(actions, ["toggleMute", "toggleMute", "toggleDeafen", "toggleDeafen", "leave"]);
+});
+
+test("voice actions reject stale sessions, accounts, settings, notifications and unloaded panels", () => {
+    const actions = [];
+    let selected = owner;
+    const f = fixture({ enabled: true }, host => {
+        host.discord = { foregroundUser: () => selected, async voice(action) { actions.push(action); } };
+    });
+    registerPrivacyShield(f.host, {}, f.island);
+    f.emit("voice", ownVoice({ self_mute: false, self_deaf: false }));
+    f.button("Développer").onPress();
+    const old = f.button("Quitter l’appel");
+    selected = null;
+    old.onPress();
+    selected = owner;
+    f.moveTo(other);
+    old.onPress();
+    f.moveTo(owner);
+    f.emit("voice", ownVoice({ session_id: "next", channel_id: other }));
+    old.onPress();
+    assert.deepEqual(f.currentPanel().buttons.map(item => item.label), ["Réduire", "Quitter l’appel"]);
+    const leave = f.button("Quitter l’appel");
+    f.island.observeNotification("Nouvelle mention Discord");
+    leave.onPress();
+    f.button("Fermer l’alerte").onPress();
+    const current = f.button("Quitter l’appel");
+    f.set("dynamicIslandeCallControls", false);
+    current.onPress();
+    assert.deepEqual(f.currentPanel().buttons.map(item => item.label), ["Réduire"]);
+    f.set("dynamicIslandeCallControls", true);
+    const beforeSwitch = f.button("Quitter l’appel");
+    f.switchTo(other);
+    f.switchTo(owner);
+    beforeSwitch.onPress();
+    f.emit("voice", ownVoice());
+    f.button("Développer").onPress();
+    const last = f.button("Quitter l’appel");
+    f.unload();
+    last.onPress();
+    assert.deepEqual(actions, []);
+});
+
+test("voice failures are private, never retry and do not surface in a later call", async () => {
+    const actions = [], errors = [];
+    let reject;
+    const f = fixture({ enabled: true }, host => {
+        host.ui.toast = message => errors.push(message);
+        host.discord = {
+            foregroundUser: () => owner,
+            voice(action) {
+                actions.push(action);
+                if (actions.length === 1) throw new Error("private native detail");
+                return new Promise((_, fail) => { reject = fail; });
+            }
+        };
+    });
+    registerPrivacyShield(f.host, {}, f.island);
+    f.emit("voice", ownVoice({ self_mute: false, self_deaf: false }));
+    f.button("Développer").onPress();
+    f.button("Couper le son").onPress();
+    assert.equal(errors.length, 1);
+    assert.doesNotMatch(errors[0], /private/u);
+    f.button("Quitter l’appel").onPress();
+    f.button("Couper le son").onPress();
+    f.emit("voice", ownVoice({ session_id: "replacement" }));
+    reject(new Error("private"));
+    await setImmediate();
+    assert.equal(errors.length, 1);
+    assert.deepEqual(actions, ["toggleDeafen", "leave"]);
+});
+
+test("unsupported hosts and the Classic opt-out keep the call display read-only", () => {
+    for (const [discord, showCallControls] of [
+        [{ foregroundUser: () => owner }, true],
+        [{ voice() { assert.fail(); } }, true],
+        [{ foregroundUser: () => owner, voice() { assert.fail(); } }, false]
+    ]) {
+        const f = fixture({ enabled: true, showCallControls }, host => { host.discord = discord; });
+        f.island.observeVoice({ account: owner, channel, session: "", muted: true });
+        assert.equal(f.currentPanel(), undefined);
+        f.island.observeVoice({ account: owner, channel, session: "valid", muted: true });
+        f.button("Développer").onPress();
+        assert.equal(f.currentPanel().subtitle, "Micro coupé");
+        assert.deepEqual(f.currentPanel().buttons.map(item => item.label), ["Réduire"]);
+    }
+});
+
 test("uses transient generic message labels and honors the existing share privacy guard", async () => {
     const f = fixture({ enabled: true });
     const guarded = registerPrivacyShield(f.host, { enabled: true }, f.island);
@@ -318,7 +449,7 @@ test("registers the supported Classic settings for import and Cloud without mapp
     const fields = portableSettingFields.filter(field => field.plugin === "DynamicIslande");
     const f = fixture();
     assert.deepEqual(fields.map(field => field.option), ["enabled", "keepIslandVisible", "showSpotifyIsland", "showSpotifyPanel",
-        "showVoiceIsland", "showScreenShareIsland", "morphNotifications"]);
+        "showVoiceIsland", "showCallControls", "showScreenShareIsland", "morphNotifications"]);
     assert.ok(fields.every(field => f.definitions[field.key]?.type === "switch"));
     assert.equal(fixture({}, host => { delete host.ui.addUserPanel; }).island, undefined);
 });

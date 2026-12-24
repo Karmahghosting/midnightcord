@@ -6,7 +6,8 @@
 import { sunbirdAccountLocation } from "./command-account.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
-type Button = { label: string; icon?: string; onPress(): void; };
+type Button = { label: string; icon?: string; danger?: boolean; onPress(): void; };
+type VoiceAction = "toggleMute" | "toggleDeafen" | "leave";
 type Panel = {
     title: string; subtitle?: string; buttons: Button[];
     progress?: { value: number; start: string; end: string; };
@@ -32,21 +33,23 @@ type Settings = {
     dynamicIslandeSpotify: boolean;
     dynamicIslandeSpotifyPanel: boolean;
     dynamicIslandeVoice: boolean;
+    dynamicIslandeCallControls: boolean;
     dynamicIslandeShare: boolean;
     dynamicIslandeNotifications: boolean;
 };
 type Preferences = {
     enabled?: boolean; keepIslandVisible?: boolean; showSpotifyIsland?: boolean; showSpotifyPanel?: boolean;
-    showVoiceIsland?: boolean; showScreenShareIsland?: boolean; morphNotifications?: boolean;
+    showVoiceIsland?: boolean; showCallControls?: boolean; showScreenShareIsland?: boolean; morphNotifications?: boolean;
 };
 interface Host {
     platform?: string;
     gateway?: { ready?: unknown; };
     on?(signal: unknown, handler: () => void): void;
     settings: { define(schema: Record<keyof Settings, Switch> & { dynamicIslandeReopen?: SettingsButton; }): Readonly<Settings>; };
-    discord?: { foregroundUser?(): string | null; };
+    discord?: { foregroundUser?(): string | null; voice?(action: VoiceAction): Promise<void>; };
     ui: {
         currentPlace?(): { currentUserId?: string | null; };
+        toast?(message: string): void;
         addUserPanel?(panel: Panel): (() => void) & { update(panel: Panel): void; };
         showFloatingPanel?(options: FloatingPanel & Partial<Corner> & {
             onClose(): void; onMove(x: number, y: number): void;
@@ -72,6 +75,11 @@ const spotifyIdle = 30_000;
 const startupDelays = [250, 500, 1_000, 2_000, 4_000];
 const buttonPaths = new Map([
     ["Développer", "m6 9 6 6 6-6"], ["Réduire", "m6 15 6-6 6 6"], ["Fermer l’alerte", "m6 6 12 12M6 18 18 6"],
+    ["Couper le micro", "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4M9 22h6"],
+    ["Réactiver le micro", "M10 3a3 3 0 0 1 5 2v6M9 9v3a3 3 0 0 0 4 3M5 11a7 7 0 0 0 12 5M19 11v1m-7 6v4M9 22h6M3 3l18 18"],
+    ["Couper le son", "M3 17v-5a9 9 0 0 1 18 0v5M3 14h4v7H5a2 2 0 0 1-2-2zM21 14h-4v7h2a2 2 0 0 0 2-2z"],
+    ["Réactiver le son", "M3 17v-5a9 9 0 0 1 2-5m3-3a9 9 0 0 1 13 8v5M3 14h4v7H5a2 2 0 0 1-2-2zM21 14h-4v2M3 3l18 18"],
+    ["Quitter l’appel", "M2 14c0-8 20-8 20 0v2l-5 1-1-4a14 14 0 0 0-8 0l-1 4-5-1z"],
     ["Activité suivante", "M4 12h15m-6-6 6 6-6 6"], ["Précédent", "M5 5v14m14 0L8 12l11-7z"],
     ["Suivant", "M19 5v14M5 5l11 7-11 7z"], ["Pause", "M9 5v14m6-14v14"], ["Lire", "m8 5 11 7-11 7z"]
 ]);
@@ -105,6 +113,7 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
     let closedFor: string | undefined;
     let corner: Corner | undefined;
     let voice: Voice | undefined;
+    let pendingVoice: Voice | undefined;
     let playback: IslandPlayback | undefined;
     let pausedAt: number | undefined;
     let cue: { account: string; label: string; until: number; } | undefined;
@@ -119,6 +128,10 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         dynamicIslandeSpotify: { type: "switch", default: defaults.showSpotifyIsland !== false, title: "Afficher Spotify dans Dynamic Island", onChange: change },
         dynamicIslandeSpotifyPanel: { type: "switch", default: defaults.showSpotifyPanel === true, title: "Garder aussi le lecteur Spotify séparé", onChange: change },
         dynamicIslandeVoice: { type: "switch", default: defaults.showVoiceIsland !== false, title: "Afficher mon appel vocal dans Dynamic Island", onChange: change },
+        dynamicIslandeCallControls: {
+            type: "switch", default: defaults.showCallControls !== false,
+            title: "Afficher les commandes du micro, du son et de déconnexion dans Dynamic Island", onChange: change
+        },
         dynamicIslandeShare: { type: "switch", default: defaults.showScreenShareIsland !== false, title: "Afficher mon partage d’écran dans Dynamic Island", onChange: change },
         dynamicIslandeNotifications: {
             type: "switch", default: defaults.morphNotifications !== false,
@@ -147,6 +160,7 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
 
     function reset() {
         voice = undefined;
+        pendingVoice = undefined;
         playback = undefined;
         cue = undefined;
         pausedAt = undefined;
@@ -252,6 +266,47 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         } catch { cancel(); }
     }
 
+    function currentCall(call: Voice) {
+        try {
+            return voice === call && settings.dynamicIslandeVoice && settings.dynamicIslandeCallControls
+                && ui.currentPlace?.().currentUserId === call.account && foreground() === call.account
+                && host.discord?.foregroundUser?.() === call.account;
+        } catch { return false; }
+    }
+
+    async function controlVoice(call: Voice, action: VoiceAction) {
+        if (pendingVoice || !host.discord?.voice || !currentCall(call)) return;
+        pendingVoice = call;
+        try {
+            await host.discord.voice(action);
+        } catch {
+            if (currentCall(call)) {
+                try { ui.toast?.("Discord n’a pas pu exécuter cette commande vocale."); } catch { }
+            }
+        } finally {
+            if (pendingVoice === call) {
+                pendingVoice = undefined;
+                // Invalidate the clicked buttons, but let the next voice event supply the actual state.
+                if (currentCall(call) && view) render();
+            }
+        }
+    }
+
+    function voiceControls(call: Voice): Button[] {
+        if (typeof host.discord?.voice !== "function" || !currentCall(call)) return [];
+        const controls: Button[] = [];
+        if (typeof call.muted === "boolean") controls.push({
+            label: call.muted ? "Réactiver le micro" : "Couper le micro",
+            onPress() { void controlVoice(call, "toggleMute"); }
+        });
+        if (typeof call.deafened === "boolean") controls.push({
+            label: call.deafened ? "Réactiver le son" : "Couper le son",
+            onPress() { void controlVoice(call, "toggleDeafen"); }
+        });
+        controls.push({ label: "Quitter l’appel", danger: true, onPress() { void controlVoice(call, "leave"); } });
+        return controls;
+    }
+
     function render() {
         const account = foreground();
         if (!account) { reset(); return false; }
@@ -271,6 +326,7 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         }
         if (settings.dynamicIslandeVoice && voice?.account === account) activities.push({
             id: "voice", label: "Appel Discord",
+            controls: expanded && !cue ? voiceControls(voice) : undefined,
             panel: { title: "Appel Discord", subtitle: voice.deafened ? "Son coupé" : voice.muted ? "Micro coupé" : "Connecté en vocal" }
         });
         if (!activities.length && !cue && !settings.dynamicIslandeKeepVisible) {
@@ -304,7 +360,11 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
             render();
         }));
         if (!cue && expanded) {
-            buttons.push(...(activity?.controls ?? []).map(control => button(control.label, control.onPress, control.icon)));
+            for (const control of activity?.controls ?? []) {
+                const action = button(control.label, control.onPress, control.icon);
+                if (control.danger) action.danger = true;
+                buttons.push(action);
+            }
         }
         try {
             const panel = { ...summary, subtitle, buttons };
@@ -327,7 +387,8 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
 
     function observeVoice(event?: IslandVoice) {
         if (!event) { voice = undefined; render(); return; }
-        if (foreground() !== event.account) return;
+        if (foreground() !== event.account || typeof event.session !== "string" || !/^[!-~]{1,128}(?![\s\S])/u.test(event.session)
+            || (event.channel !== null && !isSnowflake(event.channel))) return;
         if (event.channel === null) {
             if (voice?.session !== event.session) return;
             voice = undefined;
