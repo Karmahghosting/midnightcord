@@ -9,7 +9,7 @@ use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
     host::{defer, foreground_user},
     stores::Cell,
-    ui::{Decorator, Piece, Rendered, current_place, decorate},
+    ui::{Piece, Rendered, current_place, decorate},
 };
 use sunbird_sdk::{Decoration, Event};
 
@@ -18,6 +18,7 @@ const MEMBERS: u32 = 2;
 const READ: u32 = 3;
 const ROLE: u32 = 4;
 const MEMBER: u32 = 5;
+const READ_MEMBERS: u32 = 6;
 // Desktop orders accessories by ascending priority and uses the last tint.
 // CustomUserColors uses priority zero, so a manual color wins.
 const PRIORITY: i32 = -1000;
@@ -27,6 +28,9 @@ const SIMPLE: &str = concat!(
 );
 const ROLES: &str = concat!(
     include_str!("../../rendered-message-scope.sql"), include_str!("cache.sql"), include_str!("roles.sql")
+);
+const MEMBER_ROLES: &str = concat!(
+    include_str!("../../rendered-message-scope.sql"), include_str!("members.sql"), include_str!("roles.sql")
 );
 
 #[derive(sunbird_sdk::Settings)]
@@ -61,7 +65,7 @@ struct Author {
 
 thread_local! {
     static CACHE: RefCell<Cache<Author>> = RefCell::default();
-    static DOTS: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+    static DOTS: RefCell<Cache<Author>> = RefCell::default();
     static ROLES_CHANGED: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
     static AUTHORS: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
 }
@@ -85,8 +89,12 @@ fn decode(row: &[Cell]) -> Option<(u64, Option<Author>)> {
 fn refresh() {
     AUTHORS.with_borrow_mut(BTreeSet::clear);
     CACHE.with_borrow_mut(|cache| cache.refresh(true));
-    DOTS.with_borrow(|slot| {
-        if let Some(dots) = slot { dots.invalidate(None); }
+    DOTS.with_borrow_mut(|cache| cache.refresh(true));
+}
+
+fn track(user: u64) {
+    AUTHORS.with_borrow_mut(|seen| {
+        if seen.len() < 256 { seen.insert(user); }
     });
 }
 
@@ -108,7 +116,7 @@ impl Plugin for MidnightcordIrcColors {
         let dots = decorate(MEMBERS, Decoration::MemberName.name(), PRIORITY)
             .map_err(|error| error.name().to_owned())?;
         CACHE.with_borrow_mut(|cache| cache.decoration = Some(chat));
-        DOTS.set(Some(dots));
+        DOTS.with_borrow_mut(|cache| cache.decoration = Some(dots));
         let all = Filter { channel: None, guild: None, author: None };
         let mut events = Vec::new();
         events.extend(subscribe(MEMBER, Event::GuildMemberUpdate.name(), all).ok());
@@ -148,7 +156,15 @@ impl Plugin for MidnightcordIrcColors {
             // The member-name slot only appends a piece. Never replace the
             // native role color or assume this user-only callback belongs to a DM.
             if !options.dots || options.private_only { return None; }
-            let color = tint(id, id, Context::NoRoleColor, options.lightness, false, false)?;
+            let context = if options.preserve {
+                let scope = Scope::foreground().filter(|s| foreground_user() == Some(s.account))?;
+                if current_place().guild.is_none() { return None; }
+                track(id);
+                let (author, ticket) = DOTS.with_borrow_mut(|cache| cache.lookup(scope, id));
+                if let Some(ticket) = ticket { defer(READ_MEMBERS, ticket); }
+                author.filter(|member| member.id == id)?.context
+            } else { Context::Server };
+            let color = tint(id, id, context, options.lightness, false, options.preserve)?;
             return Some(Rendered {
                 pieces: vec![Piece { text: "●".to_owned(), color: Some(color), icons: Vec::new() }],
                 tint: None,
@@ -160,15 +176,16 @@ impl Plugin for MidnightcordIrcColors {
         if let Some(ticket) = ticket { defer(READ, ticket); }
         let author = author?;
         if options.preserve && !options.private_only && author.context != Context::Private {
-            AUTHORS.with_borrow_mut(|seen| {
-                if seen.len() < 256 { seen.insert(author.id); }
-            });
+            track(author.id);
         }
         let color = tint(scope.account, author.id, author.context, options.lightness, options.private_only, options.preserve)?;
         Some(Rendered { pieces: Vec::new(), tint: Some(color) })
     }
 
     async fn deferred(tag: u32, ticket: u64) {
+        if tag == READ_MEMBERS {
+            return fill(&DOTS, tag, ticket, MEMBER_ROLES, decode).await;
+        }
         if tag != READ { return; }
         let options = Options::load();
         let query = if options.preserve && !options.private_only { ROLES } else { SIMPLE };
