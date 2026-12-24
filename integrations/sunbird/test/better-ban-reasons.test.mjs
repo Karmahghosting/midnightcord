@@ -191,3 +191,61 @@ test("one-line validation, bounded reasons and pagination preserve exact choices
     f.press("Copier", 2);
     assert.deepEqual(f.copies, ["Motif 7"]);
 });
+
+test("duration hints follow edits and removals, never touching clipboard text or Discord", () => {
+    const f = fixture();
+    f.add("Premier");
+    f.submit("Deuxième");
+    f.press("Modifier", 1);
+    f.press("Période de suppression…");
+    f.press("Ne rien supprimer");
+    f.press("Modifier", 1);
+    f.submit("Mis à jour");
+    f.press("Modifier");
+    f.press("Supprimer…");
+    f.press("Supprimer");
+    assert.deepEqual(f.store.get(prefix + owner), { owner, reasons: ["Mis à jour"], deleteSeconds: [0] });
+    f.open();
+    f.press("Copier");
+    assert.deepEqual(f.copies, ["Mis à jour"]);
+    assert.match(f.notices.at(-1), /Ne rien supprimer/);
+    f.manage();
+    f.press("Modifier");
+    f.press("Période de suppression…");
+    f.press("7 derniers jours");
+    assert.deepEqual(f.store.get(prefix + owner).deleteSeconds, [604800]);
+});
+
+test("one-off reasons are validated and copied without storage or a stale callback", () => {
+    const f = fixture();
+    f.open();
+    f.press("Motif libre…");
+    f.submit("a\nb");
+    assert.deepEqual(f.copies, []);
+    f.submit(" Ponctuel ");
+    assert.deepEqual(f.copies, ["Ponctuel"]);
+    assert.equal(f.store.size, 0);
+    f.open();
+    f.press("Motif libre…");
+    const submit = f.input().onSubmit;
+    f.switchTo(other);
+    submit("Tardif");
+    assert.deepEqual(f.copies, ["Ponctuel"]);
+});
+
+test("invalid or concurrently edited durations fail closed", () => {
+    const f = fixture();
+    f.add("Privé");
+    f.open();
+    const stale = f.buttons("Copier")[0].onPress;
+    const row = f.store.get(prefix + owner);
+    row.deleteSeconds = [3600];
+    stale();
+    assert.deepEqual(f.copies, []);
+    const count = f.pages.length;
+    for (const invalid of [[], [null, 0], ["3600"], [-1], [1], null]) {
+        row.deleteSeconds = invalid;
+        f.open();
+        assert.equal(f.pages.length, count);
+    }
+});

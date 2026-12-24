@@ -9,6 +9,7 @@ import { isSnowflake } from "./portable-settings.mjs";
 type Menu = { target: string; id: string; userId?: string; currentUserId: string | null; };
 type Site = { owner: string; guild: string; channel: string | null; user: string; };
 type Scope = { owner: string; selection?: Site; };
+type Reason = { text: string; deleteSeconds: number | null; };
 type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; text: string; }
     | { type: "code"; title: string; text: string; }
@@ -46,6 +47,11 @@ const storagePrefix = "midnightcord.better-ban-reasons.v1:";
 const limit = 32;
 const maxLength = 512;
 const perPage = 5;
+const durations = new Map<number | null, string>([
+    [null, "Par défaut dans Discord"], [0, "Ne rien supprimer"], [3600, "Dernière heure"],
+    [21600, "6 dernières heures"], [43200, "12 dernières heures"], [86400, "24 dernières heures"],
+    [259200, "3 derniers jours"], [604800, "7 derniers jours"]
+]);
 
 function clean(value: unknown): string | undefined {
     if (typeof value !== "string" || value.length > maxLength || /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u.test(value)) return;
@@ -55,21 +61,26 @@ function clean(value: unknown): string | undefined {
 
 // The reason texts stay outside settings, portable preferences and menu labels.
 // Store only a reusable list for the authoring account, never the selected user.
-function decode(owner: string, value: unknown): string[] {
+function decode(owner: string, value: unknown): Reason[] {
     if (value === undefined) return [];
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
-    const row = value as { owner?: unknown; reasons?: unknown; };
+    const row = value as { owner?: unknown; reasons?: unknown; deleteSeconds?: unknown; };
     if (row.owner !== owner || !Array.isArray(row.reasons) || row.reasons.length > limit) throw new Error();
-    const reasons: string[] = [];
-    for (const reason of row.reasons) {
-        if (typeof reason !== "string" || clean(reason) !== reason || reasons.includes(reason)) throw new Error();
-        reasons.push(reason);
+    if (row.deleteSeconds !== undefined && (!Array.isArray(row.deleteSeconds)
+        || row.deleteSeconds.length !== row.reasons.length)) throw new Error();
+    const reasons: Reason[] = [];
+    for (const [index, reason] of row.reasons.entries()) {
+        const seconds = row.deleteSeconds === undefined ? null : row.deleteSeconds[index];
+        if (typeof reason !== "string" || clean(reason) !== reason || reasons.some(r => r.text === reason)
+            || !durations.has(seconds)) throw new Error();
+        reasons.push({ text: reason, deleteSeconds: seconds });
     }
     return reasons;
 }
 
-function equal(a: readonly string[], b: readonly string[]) {
-    return a.length === b.length && a.every((value, i) => value === b[i]);
+function equal(a: readonly Reason[], b: readonly Reason[]) {
+    return a.length === b.length && a.every((value, i) =>
+        value.text === b[i].text && value.deleteSeconds === b[i].deleteSeconds);
 }
 
 export function registerBetterBanReasons(host: Host, defaults: { enabled?: boolean; } = {}) {
@@ -129,7 +140,7 @@ export function registerBetterBanReasons(host: Host, defaults: { enabled?: boole
         return decode(owner, records.get(storagePrefix + owner));
     }
 
-    function show(scope: Scope, reasons: string[], build: (guard: Guard) => Section[]) {
+    function show(scope: Scope, reasons: Reason[], build: (guard: Guard) => Section[]) {
         close();
         if (!valid(scope)) return;
         const view: View = current = {};
@@ -163,9 +174,13 @@ export function registerBetterBanReasons(host: Host, defaults: { enabled?: boole
         }
     }
 
-    function save(scope: Scope, reasons: string[], offset: number) {
+    function save(scope: Scope, reasons: Reason[], offset: number) {
         if (scope.selection || !valid(scope)) return;
-        records.set(storagePrefix + scope.owner, { owner: scope.owner, reasons });
+        const deleteSeconds = reasons.map(r => r.deleteSeconds);
+        records.set(storagePrefix + scope.owner, {
+            owner: scope.owner, reasons: reasons.map(r => r.text),
+            ...(deleteSeconds.some(value => value !== null) ? { deleteSeconds } : {})
+        });
         if (!valid(scope) || !equal(read(scope.owner), reasons)) {
             close();
             return notice(unavailable);
@@ -173,16 +188,29 @@ export function registerBetterBanReasons(host: Host, defaults: { enabled?: boole
         list(scope, reasons, Math.min(offset, Math.floor(Math.max(0, reasons.length - 1) / perPage) * perPage));
     }
 
-    function edit(scope: Scope, reasons: string[], index: number, offset: number) {
+    function duration(scope: Scope, reasons: Reason[], index: number, offset: number) {
+        show(scope, reasons, guard => [
+            { type: "text", text: "Période de suppression à reporter dans Discord. Aucun message ne sera supprimé ici." },
+            { type: "code", title: durations.get(reasons[index].deleteSeconds)!, text: reasons[index].text },
+            ...Array.from(durations, ([deleteSeconds, label]): Section => ({
+                type: "buttons", buttons: [{ label, onPress: guard(() => save(scope, reasons.map((reason, i) =>
+                    i === index ? { ...reason, deleteSeconds } : reason), offset)) }]
+            })),
+            { type: "buttons", buttons: [{ label: "Retour", onPress: guard(() => edit(scope, reasons, index, offset)) }] }
+        ]);
+    }
+
+    function edit(scope: Scope, reasons: Reason[], index: number, offset: number) {
         show(scope, reasons, guard => [
             {
-                type: "input", label: "Modifier le motif et valider", initial: reasons[index], maxLength,
+                type: "input", label: "Modifier le motif et valider", initial: reasons[index].text, maxLength,
                 onSubmit: guard(value => replace(scope, reasons, value, index, offset))
             },
             { type: "buttons", buttons: [
                 { label: "Retour", onPress: guard(() => list(scope, reasons, offset)) },
+                { label: "Période de suppression…", onPress: guard(() => duration(scope, reasons, index, offset)) },
                 { label: "Supprimer…", onPress: guard(() => show(scope, reasons, confirm => [
-                    { type: "code", title: "Supprimer ce motif local ?", text: reasons[index] },
+                    { type: "code", title: "Supprimer ce motif local ?", text: reasons[index].text },
                     { type: "buttons", buttons: [
                         { label: "Annuler", onPress: confirm(() => list(scope, reasons, offset)) },
                         { label: "Supprimer", onPress: confirm(() => save(scope, reasons.filter((_, i) => i !== index), offset)) }
@@ -192,16 +220,24 @@ export function registerBetterBanReasons(host: Host, defaults: { enabled?: boole
         ]);
     }
 
-    function replace(scope: Scope, reasons: string[], value: unknown, index: number, offset: number) {
+    function replace(scope: Scope, reasons: Reason[], value: unknown, index: number, offset: number) {
         const text = clean(value);
         if (!text) return notice("Saisis un motif sur une ligne, jusqu’à 512 caractères.");
-        if (reasons.some((reason, i) => reason === text && i !== index)) return notice("Ce motif existe déjà.");
+        if (reasons.some((reason, i) => reason.text === text && i !== index)) return notice("Ce motif existe déjà.");
         const next = [...reasons];
-        next[index] = text;
+        next[index] = { text, deleteSeconds: reasons[index]?.deleteSeconds ?? null };
         save(scope, next, offset);
     }
 
-    function list(scope: Scope, reasons: string[], offset = 0) {
+    function copyReason(value: unknown, seconds: number | null) {
+        const text = clean(value);
+        if (!text) return notice("Saisis un motif sur une ligne, jusqu’à 512 caractères.");
+        try { copy(text); } catch { return notice("Copie impossible."); }
+        close();
+        notice(seconds === null ? "Motif copié." : "Motif copié. À sélectionner dans Discord · " + durations.get(seconds));
+    }
+
+    function list(scope: Scope, reasons: Reason[], offset = 0) {
         show(scope, reasons, guard => {
             const sections: Section[] = [{ type: "text", text: scope.selection
                 ? "Copie uniquement le texte dans le presse-papiers. Aucune action sur le membre."
@@ -214,17 +250,21 @@ export function registerBetterBanReasons(host: Host, defaults: { enabled?: boole
                 type: "text", text: "Ajoute un premier motif dans les paramètres de BetterBanReasons."
             });
             for (let i = offset; i < Math.min(offset + perPage, reasons.length); i++) {
-                sections.push({ type: "code", title: "Motif " + (i + 1), text: reasons[i] });
+                const { text, deleteSeconds } = reasons[i];
+                sections.push({ type: "code", title: "Motif " + (i + 1) + " · " + durations.get(deleteSeconds), text });
                 const button: Button = scope.selection ? {
-                    label: "Copier", onPress: guard(() => {
-                        try { copy(reasons[i]); } catch { return notice("Copie impossible."); }
-                        close();
-                        notice("Motif copié.");
-                    })
+                    label: "Copier", onPress: guard(() => copyReason(text, deleteSeconds))
                 } : { label: "Modifier", onPress: guard(() => edit(scope, reasons, i, offset)) };
                 sections.push({ type: "buttons", buttons: [button] });
             }
             const buttons: Button[] = [];
+            if (scope.selection) buttons.push({
+                label: "Motif libre…", onPress: guard(() => show(scope, reasons, once => [
+                    { type: "input", label: "Valide pour copier sans enregistrer", initial: "", maxLength,
+                        onSubmit: once(value => copyReason(value, null)) },
+                    { type: "buttons", buttons: [{ label: "Retour", onPress: once(() => list(scope, reasons, offset)) }] }
+                ]))
+            });
             if (offset > 0) buttons.push({ label: "Page précédente", onPress: guard(() => list(scope, reasons, offset - perPage)) });
             if (offset + perPage < reasons.length) buttons.push({ label: "Page suivante", onPress: guard(() => list(scope, reasons, offset + perPage)) });
             if (buttons.length) sections.push({ type: "buttons", buttons });
