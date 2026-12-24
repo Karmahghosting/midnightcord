@@ -38,15 +38,18 @@ interface Host {
             encryptedMessageEncryptFile?: SettingButton;
             encryptedMessageCompose?: SettingButton;
             encryptedMessageComposerButton?: Switch;
+            encryptedMessageAutoEncrypt?: Switch;
             encryptedMessageCloseSession: SettingButton;
         }): {
             readonly encryptedMessageEnabled: boolean;
             readonly encryptedMessageComposerButton?: boolean;
+            readonly encryptedMessageAutoEncrypt?: boolean;
             readonly encryptedMessageIterations: string;
             readonly encryptedMessageUrlSafeBase64: boolean;
             readonly encryptedMessageAcceptLegacy: boolean;
         };
     };
+    messages?: { onSend?(interceptor: (text: string, context?: Context) => string | false | void): () => void; };
     commands?: {
         register(options: {
             name: string;
@@ -123,6 +126,7 @@ function takeLocalMessage(file: unknown) {
 
 export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promise<EncryptedMessageCrypto>, defaults: Preferences = {}) {
     const { ui, commands, sleep } = host;
+    const onSend = typeof host.messages?.onSend === "function" ? host.messages.onSend.bind(host.messages) : undefined;
     const registerCommand = typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
     const chooseFile = typeof ui.chooseLocalFile === "function" ? ui.chooseLocalFile.bind(ui) : undefined;
     const insertComposer = ui.supportsRevocablePageOnClose === true && typeof ui.insertComposerForForeground === "function"
@@ -149,6 +153,10 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
         encryptedMessageEnabled: { type: "switch", title: "Messages chiffrés", default: defaults.enabled === true, onChange() { reset(); refresh(); } },
         ...(compose && ui.addComposerButton && ui.supportsRevocablePageOnClose && { encryptedMessageComposerButton: {
             type: "switch" as const, title: "Afficher le cadenas dans la barre de saisie", default: false, onChange: refresh
+        } }),
+        ...(onSend && { encryptedMessageAutoEncrypt: {
+            type: "switch" as const, title: "Chiffrer automatiquement mes messages dans les salons dont la session est ouverte",
+            default: false, onChange() { }
         } }),
         encryptedMessageIterations: {
             type: "select", title: "Itérations PBKDF2",
@@ -288,12 +296,16 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
         } catch { if (isHere(scope)) notify("Impossible d’ouvrir la saisie du message chiffré."); }
     }
 
-    function prepareMessage(guard: ChannelGuard, lease: Lease, plaintext: Uint8Array) {
+    function encrypt(lease: Lease, plaintext: Uint8Array) {
         const selected = Number(settings.encryptedMessageIterations);
-        const encrypted = encryptMessageBytes(lease.crypto, lease.password, plaintext, {
+        return encryptMessageBytes(lease.crypto, lease.password, plaintext, {
             iterations: isEncryptedMessageIterations(selected) ? selected : defaultEncryptedMessageIterations,
             urlSafe: settings.encryptedMessageUrlSafeBase64 !== false
         });
+    }
+
+    function prepareMessage(guard: ChannelGuard, lease: Lease, plaintext: Uint8Array) {
+        const encrypted = encrypt(lease, plaintext);
         let page: typeof view;
         const current = () => page !== undefined && view === page && isHere(guard) && currentLease(guard) === lease;
         const buttons: Button[] = [{ label: "Copier le texte chiffré", onPress() {
@@ -361,6 +373,26 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
                 if (isHere(message.guard)) notify("Impossible de déchiffrer ce message avec le mot de passe du salon.");
             } finally { plaintext?.fill(0); }
         }
+    });
+
+    const removeSend = onSend?.((text, context) => {
+        if (!enabled() || settings.encryptedMessageAutoEncrypt !== true || typeof text !== "string" || !text.trim()) return;
+        const scope = scopeFrom(getPlace());
+        if (!scope || !isHere(scope) || (context?.channelId != null && context.channelId !== scope.channel)
+            || (context?.currentUserId != null && context.currentUserId !== scope.account)) return;
+        const guard = getGuard(scope);
+        const lease = guard && currentLease(guard);
+        if (!lease || parseEncryptedMessage(text, settings.encryptedMessageAcceptLegacy !== false)) return;
+        const bytes = encodeSunbirdText(text, maxMessageBytes);
+        if (!bytes) {
+            notify("Message non envoyé : il dépasse 1 400 octets et ne peut pas être chiffré.");
+            return false;
+        }
+        try { return encrypt(lease, bytes); }
+        catch {
+            notify("Message non envoyé : le chiffrement a échoué.");
+            return false;
+        } finally { bytes.fill(0); }
     });
 
     function cancelPicker(scope: Scope) {
@@ -499,6 +531,7 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
         refresh();
         removeAction?.();
         removeCommand?.();
+        removeSend?.();
     });
 
     return {

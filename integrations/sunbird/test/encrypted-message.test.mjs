@@ -21,7 +21,7 @@ const crypto = {
     deriveKey: (secret, salt, iterations) => pbkdf2Sync(secret, salt, iterations, 32, "sha256")
 };
 
-function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands = true, nativeInput, nativeClose, insertComposer } = {}) {
+function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands = true, nativeInput, nativeClose, insertComposer, messages } = {}) {
     let place = { channelId: channel, currentUserId: account };
     let command, action, changeAccount, unload, schema;
     const prefs = {};
@@ -39,6 +39,7 @@ function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands
             prefs.encryptedMessageEnabled = true;
             return prefs;
         } },
+        messages,
         commands: commands ? { register(value) { command = value; registrations++; return () => { registrations--; }; } } : undefined,
         ui: {
             addComposerButton(button) { composer.add(button); return () => composer.delete(button); },
@@ -535,4 +536,30 @@ test("invalid files, malformed UTF-8, setting changes and unload leave no usable
     assert.deepEqual(f.copied, []);
     f.unload();
     assert.equal(f.registrations, 0);
+});
+
+test("automatic encryption only rewrites sends of the open channel session and never leaks plaintext", async () => {
+    let send, removed = 0;
+    const f = fixture(undefined, { messages: { onSend(fn) { send = fn; return () => { removed++; }; } } });
+    const context = { channelId: channel, currentUserId: account };
+    assert.equal(send(plaintext, context), undefined);
+    await f.command("ouvrir", f.file(password));
+    assert.equal(send(plaintext, context), undefined);
+    f.set("encryptedMessageAutoEncrypt", true);
+    const sent = send(plaintext, context);
+    assert.match(sent, /^SC:[\w-]+:SC$/);
+    assert.equal(decoder.decode(decryptMessageBytes(crypto, encoder.encode(password), sent)), plaintext);
+    assert.equal(send(sent, context), undefined);
+    assert.equal(send("   ", context), undefined);
+    assert.equal(send(plaintext, { channelId: otherChannel, currentUserId: account }), undefined);
+    assert.equal(send(plaintext, { channelId: channel, currentUserId: otherAccount }), undefined);
+    assert.equal(send("é".repeat(701), context), false);
+    assert.match(f.toasts.at(-1), /1 400 octets/);
+    f.setPlace({ channelId: otherChannel });
+    assert.equal(send(plaintext, { channelId: otherChannel, currentUserId: account }), undefined);
+    f.setPlace({ channelId: channel });
+    await f.command("fermer");
+    assert.equal(send(plaintext, context), undefined);
+    f.unload();
+    assert.equal(removed, 1);
 });
