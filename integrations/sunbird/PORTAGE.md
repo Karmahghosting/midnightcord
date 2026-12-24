@@ -5,12 +5,12 @@ Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midn
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Midnightcord | 69 | 14 | 55 | 138 |
-| Hérités | 102 | 55 | 121 | 278 |
-| Total | 171 | 69 | 176 | 416 |
+| Hérités | 102 | 54 | 122 | 278 |
+| Total | 171 | 68 | 177 | 416 |
 
 La jauge de [midnightcord.fr](https://midnightcord.fr/) mesure la part des plugins dont au moins une fonction a été portée. Elle additionne les colonnes « Partiels identifiés » et « À vérifier » et divise le résultat par le total. Pour chaque nouveau portage, déplacer le plugin dans sa ligne d’origine et actualiser la ligne Total au même commit. Le site relit ce tableau automatiquement.
 
-Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 176 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
+Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 38 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 177 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
 
 Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cfa6391270ecad36af3d3023c07d3eed67bad42) contient 81 composants WASM. Chacun a réussi un cycle d’activation, de désactivation et de réactivation dans le simulateur Windows de Sunbird. Plusieurs plugins utilisent le même composant. Le nombre de composants ne sert donc pas au calcul de la jauge.
 
@@ -19,13 +19,13 @@ Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cf
 Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnement en session restent à vérifier.
 
 - **[SilentMessageToggle](silent-message-toggle.mts)** — Le bouton se réinitialise dès qu’un changement de salon est détecté, même sans envoi. Trois modes de persistance et désactivation automatique testés. Sunbird lit le salon toutes les 150 ms pendant l’armement local. Un aller-retour plus rapide peut lui échapper.
+- **[CleanChannelName](clean-channel-name.mts)** — Noms simplifiés dans la liste native compatible, les favoris, les onglets et la recherche vocale. Après un renommage, attend la concordance du cache. Le nom stocké et le formulaire d’édition restent intacts.
 
 ## Dernières intégrations
 
 | Plugin Classic | Commit | Fonction et limite actuelle |
 | --- | --- | --- |
 | OnePingPerDM | [`c34f04e`](https://github.com/Karmahghosting/midnightcord/commit/c34f04e4f086c5d61928deda3ef876d455db5a58) | Une alerte par MP non lu, avec exceptions par personne ou mention. Le fork demande à Discord de traiter les suivants comme silencieux sur ce client. Vérifier le son et les bannières. Aucun son forcé pour les exceptions. |
-| CleanChannelName | [`9433515`](https://github.com/Karmahghosting/midnightcord/commit/9433515c9216400f3336b2322783a69c7ff45572) | Noms simplifiés dans les onglets, les favoris, la recherche vocale et les libellés de la barre latérale compatible. Le nom original reste accessible. Vérifier le rendu et le changement de serveur. |
 | NoDMWhileStreaming | [`78c56fd`](https://github.com/Karmahghosting/midnightcord/commit/78c56fd35d6c8ce2e84a8e53371910baba31da36) | Alertes des MP et, au choix, des groupes filtrées pendant le partage ou en mode manuel Midnightcord. Option séparée pour masquer la liste privée entière. Vérifier les lignes natives, le retour après partage et les alertes Discord. Le réglage manuel de Discord n’est pas observé. |
 
 ## Médias, messages et activités
@@ -300,7 +300,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 
 ## Autres portages partiels
 
-Les quatre tableaux précédents détaillent 38 portages partiels. Les 31 autres figurent ci-dessous.
+Les quatre tableaux précédents détaillent 37 portages partiels. Les 31 autres figurent ci-dessous.
 
 - **BetterFolders** ([`70aa7011`](https://github.com/Karmahghosting/midnightcord/commit/70aa7011094c877c4835a16fc65dbfd8430b6014)) — Animation locale facultative de la colonne. Le placement des icônes de dossier reste à porter.
 - **BetterRoleContext** ([`14fed49`](https://github.com/Karmahghosting/midnightcord/commit/14fed49ab73e521c3a4ae5e7df2bf4166e8a20be)) — La fiche de rôle liste jusqu’à vingt membres vérifiés en cache. Pas d’ouverture depuis une pastille de rôle.

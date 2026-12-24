@@ -30,7 +30,7 @@ type Host = {
     stores?: MessageLogStores;
     gateway?: Record<string, unknown>;
     sleep?(milliseconds: number): Promise<void>;
-    on?(signal: unknown, handler: (event: { id?: string; }) => void): void;
+    on?(signal: unknown, handler: (event: { id?: string; name?: string; }) => void): void;
     onAccountSwitch?(handler: () => void): void;
     onUnload?(handler: () => void): void;
 };
@@ -52,6 +52,7 @@ export function registerCleanChannelName(host: Host, defaults: { enabled?: boole
     let active = true;
     let handle: LabelHandle | undefined;
     const labels = new Map<string, string | null>();
+    const renamed = new Map<string, string>();
     const pending = new Map<string, object>();
     let batch: object | undefined;
     const settings = host.settings.define({
@@ -70,6 +71,10 @@ export function registerCleanChannelName(host: Host, defaults: { enabled?: boole
         if (current.currentUserId !== account || current.guildId !== guild) return;
         for (const { id, name, kind } of rows) {
             if (pending.get(id) !== ticket) continue;
+            // CHANNEL_UPDATE can precede the SQLite commit. Never cache the old
+            // label during that window or display a name from the event alone.
+            if (renamed.has(id) && renamed.get(id) !== name) continue;
+            renamed.delete(id);
             if (Number.isInteger(kind) && ![1, 3].includes(kind)
                 && typeof name === "string" && name.length <= 200 && !/[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u.test(name)) {
                 const label = format(name, kind);
@@ -121,6 +126,7 @@ export function registerCleanChannelName(host: Host, defaults: { enabled?: boole
         batch = undefined;
         pending.clear();
         labels.clear();
+        renamed.clear();
         handle?.();
         handle = undefined;
         if (active && settings.cleanChannelNameEnabled && host.ui?.supportsChannelLabel === true
@@ -132,11 +138,16 @@ export function registerCleanChannelName(host: Host, defaults: { enabled?: boole
     host.onUnload?.(() => { active = false; refresh(); });
     for (const event of ["channelUpdate", "channelDelete"]) {
         const signal = host.gateway?.[event];
-        if (signal != null) host.on?.(signal, ({ id }) => {
+        if (signal != null) host.on?.(signal, ({ id, name }) => {
             if (!handle || !isSnowflake(id)) return;
+            renamed.delete(id);
+            if (event === "channelUpdate" && typeof name === "string" && name.length <= 200) {
+                if (renamed.size >= 512) renamed.delete(renamed.keys().next().value!);
+                renamed.set(id, name);
+            }
             labels.delete(id);
             pending.delete(id);
-            handle.update();
+            handle.update(event === "channelUpdate" ? id : undefined);
         });
     }
     refresh();

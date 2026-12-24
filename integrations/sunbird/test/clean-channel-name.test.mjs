@@ -159,6 +159,37 @@ test("the native channel list renders a cached label, refreshes renamed rows and
     assert.equal(f.label(), undefined);
 });
 
+test("a rename before the cache commit retries only that channel and skips intermediate names", async t => {
+    const name = "🎸│musique";
+    const f = fixture(t, { beforeRead(attempt, save) {
+        if (attempt === 3) save({ name: "🎨│temporaire" });
+        if (attempt === 4) save({ name });
+    } });
+    f.label();
+    await setImmediate();
+    assert.equal(f.label(), "dessin");
+    f.events.update({ id: channelId, name: "🎨│temporaire" });
+    f.events.update({ id: channelId, name });
+    assert.equal(f.label(), null);
+    await setImmediate();
+    assert.equal(f.reads(), 4);
+    assert.equal(f.label(), "musique");
+    assert.deepEqual(f.updates, Array(4).fill(channelId));
+});
+
+test("a rename without a matching cache record stays native and does not cross accounts", async t => {
+    const f = fixture(t);
+    f.events.update({ id: channelId, name: "🔑│privé" });
+    f.label();
+    await setImmediate();
+    assert.deepEqual(f.updates, [channelId]);
+    assert.equal(f.reads(), 3);
+    f.switched();
+    f.label();
+    await setImmediate();
+    assert.equal(f.label(), "dessin");
+});
+
 test("pending labels cannot cross account changes or survive deletion and unload", async t => {
     const f = fixture(t);
     f.label();
