@@ -58,6 +58,7 @@ import { registerMessageFetchTimer } from "./message-fetch-timer.mts";
 import { registerMessageLinkEmbeds } from "./message-link-embeds.mts";
 import { registerMessageLogger } from "./message-logger.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
+import { registerOnePingPerDm } from "./one-ping-per-dm.mts";
 import { registerMessagePeek } from "./message-peek.mts";
 import { registerMicLoopbackTester } from "./mic-loopback-tester.mts";
 import { registerMidnightcordAI } from "./midnightcord-ai.mts";
@@ -162,9 +163,12 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const privacyShield = registerPrivacyShield(host, preferences.PrivacyShield, island);
     const quietHours = registerQuietHoursAlerts(host, undefined, { quietDigest: preferences.QuietHours?.quietDigest });
     const smartPing = registerSmartPingFilters(host, preferences.SmartPingFilters);
+    const onePing = registerOnePingPerDm(host, preferences.OnePingPerDM);
+    const suppressAlert = onePing ? async (scope, message, author) =>
+        await smartPing?.suppressAlert(scope, message, author) || onePing.suppress(scope, message, author) : smartPing?.suppressAlert;
     const messageNotificationsHost = privacyShield ? { ...host, ui: privacyShield.ui } : host;
     const pingNotifications = registerPingNotifications(messageNotificationsHost, preferences.PingNotifications,
-        preferences.ReplyPingControl, quietHours?.allowAlert, smartPing?.suppressAlert);
+        preferences.ReplyPingControl, quietHours?.allowAlert, suppressAlert);
     const noReplyMention = registerNoReplyMention(host, preferences.NoReplyMention);
     const favorites = registerFavoriteGifSearch(host, preferences.FavoriteGifSearch, preferences.BetterGifPicker);
     const desktopTools = [
@@ -229,9 +233,9 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerImageZoom(host, imageViewer, preferences.ImageZoom), "imageZoomEnabled"],
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
         [registerKeepCurrentChannel(host, preferences.KeepCurrentChannel), "keepCurrentChannelEnabled"],
-        [registerKeywordNotify(messageNotificationsHost, preferences.KeywordNotify, quietHours?.allowAlert, smartPing?.suppressAlert), "keywordNotifyEnabled"],
+        [registerKeywordNotify(messageNotificationsHost, preferences.KeywordNotify, quietHours?.allowAlert, suppressAlert), "keywordNotifyEnabled"],
         [registerToastNotifications(messageNotificationsHost, preferences.ToastNotifications,
-            quietHours?.allowAlert, smartPing?.suppressAlert, privacyShield?.mayShowMessagePreviews), "toastNotificationsEnabled"],
+            quietHours?.allowAlert, suppressAlert, privacyShield?.mayShowMessagePreviews), "toastNotificationsEnabled"],
         [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],
         [registerLastSeen(host, preferences.LastSeen), "lastSeenEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
@@ -239,7 +243,8 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerMessageFetchTimer(host, preferences.MessageFetchTimer), "messageFetchTimerEnabled"],
         [registerMessageLinkEmbeds(withMessage(host, "messageLinkEmbedsEnabled", "body"), preferences.MessageLinkEmbeds), "messageLinkEmbedsEnabled"],
         [messageLogger, "messageLoggerEnabled"],
-        [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier, quietHours?.allowAlert, smartPing?.suppressAlert), "messageNotifierEnabled"],
+        [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier, quietHours?.allowAlert, suppressAlert), "messageNotifierEnabled"],
+        [onePing?.module, "onePingPerDmEnabled"],
         [registerMessagePeek(host, preferences.MessagePeek, privacyShield?.mayShowMessagePreviews), "messagePeekEnabled"],
         [registerMicLoopbackTester(host, micLoopbackLibrary, preferences.MicLoopbackTester), "micLoopbackTesterEnabled"],
         [ai, "midnightcordAIEnabled"],

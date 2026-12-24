@@ -42,6 +42,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     PinDMs: "pinDmsEnabled",
     RecentDMSwitcher: "recentDmSwitcherEnabled",
     MessageNotifier: "messageNotifierEnabled",
+    OnePingPerDM: "onePingPerDmEnabled",
     MessagePeek: "messagePeekEnabled",
     PrivacyShield: "privacyShieldEnabled",
     RelationshipNotifier: "relationshipNotifierEnabled",
@@ -213,6 +214,7 @@ export const polishPunctuationFrequencyBounds = Object.freeze({ min: 0, max: 100
 
 export const portableChoices = Object.freeze(/** @type {const} */ ({
     UnitConverter: { myUnits: ["imperial", "metric"] },
+    OnePingPerDM: { channelToAffect: ["both_dms", "user_dm", "group_dm"] },
     ServerInfo: { sorting: ["displayname", "username", "none"] },
     ViewIcons: { format: ["webp", "png", "jpg"], imgSize: ["128", "256", "512", "1024", "2048", "4096"] },
     FavoriteGifSearch: { searchOption: ["url", "path", "hostandpath"] },
@@ -468,6 +470,10 @@ export const portableSettingFields = [
     { plugin: "QuickReply", option: "shouldMention", key: "quickReplyShouldMention",
         validateNumber: value => Number.isInteger(value) && value >= 0 && value <= 2, nativeNumericSelect: true },
     { plugin: "MessageNotifier", option: "users", key: "messageNotifierUsers", validateText: isPortableMessageNotifierUsers },
+    { plugin: "OnePingPerDM", option: "channelToAffect", key: "onePingPerDmMode", choices: portableChoices.OnePingPerDM.channelToAffect },
+    { plugin: "OnePingPerDM", option: "allowMentions", key: "onePingPerDmMentions" },
+    { plugin: "OnePingPerDM", option: "allowEveryone", key: "onePingPerDmEveryone" },
+    { plugin: "OnePingPerDM", option: "ignoreUsers", key: "onePingPerDmIgnoreUsers", validateText: isPortableReplyMentionIds },
     { plugin: "MessagePeek", option: "hideMuted", key: "messagePeekHideMuted" },
     { plugin: "RelationshipNotifier", option: "notices", key: "relationshipNotifierNotices" },
     { plugin: "RelationshipNotifier", option: "friends", key: "relationshipNotifierFriends" },

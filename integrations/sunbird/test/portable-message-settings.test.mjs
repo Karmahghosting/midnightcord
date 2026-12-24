@@ -329,6 +329,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         MessageNotifier: Array(32).fill("18446744073709551615").join(", "),
         MessageTranslate: Array(48).fill("18446744073709551615").join(",") + "\n".repeat(17),
         NoReplyMention: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
+        OnePingPerDM: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
         ReplyPingControl: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
         ToastNotifications: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
         Quoter: "時".repeat(32),

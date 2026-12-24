@@ -10,6 +10,8 @@ Le [suivi du portage](PORTAGE.md) détaille les plugins restant à intégrer, le
 
 ## Modules en test
 
+- **OnePingPerDM** filtre les bannières Midnightcord des MP à partir du dernier message marqué comme lu. Les réglages permettent de choisir les groupes ou les conversations individuelles et de laisser passer certaines mentions ou personnes. Le son natif de Discord reste à porter.
+
 - **GlobalBadges** ajoute **Voir les badges communautaires** au menu utilisateur quand le module est activé dans les réglages Midnightcord. Choisis parmi les 16 fournisseurs et règle la position de leur nom dans les libellés. Les préférences équivalentes de Classic sont importables. La consultation télécharge l’annuaire Equicord à la demande sans transmettre l’identifiant sélectionné. L’affichage des badges sur la fiche Discord reste à porter. [Annuaire Equicord](https://badges.equicord.org/)
 
 - **NewGuildSettings** applique les préférences personnelles de notification aux serveurs que tu viens de rejoindre. Choisis la sourdine, les mentions, les événements, les messages à la une et le niveau des notifications dans les réglages Midnightcord. Le SDK vérifie l’adhésion récente et le compte actif avant d’appliquer ces préférences. L’application depuis le menu d’un serveur, les notifications mobiles, l’affichage des salons et les options vocales restent à porter.
