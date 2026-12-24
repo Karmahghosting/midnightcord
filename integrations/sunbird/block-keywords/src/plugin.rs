@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::rewrite_handler::Verdict;
+use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use rules::{Display, Rules};
 use sunbird::plugin::{
     discord::{Interceptor, Method, Request, Response, Route},
@@ -12,27 +13,65 @@ use sunbird::plugin::{
     host::{current_user, foreground_user},
     json::{Kind, Value},
     rewrite::intercept,
+    settings::{Kind as SettingKind, Spec, SwitchSpec, Value as SettingValue, define, get},
+    types::Place,
     ui::toast,
 };
 use sunbird_sdk::{Api, Event};
 
-#[derive(sunbird_sdk::Settings)]
+const WORDS: &str = "blockedWords";
+const REGEX: &str = "useRegex";
+const SENSITIVE: &str = "caseSensitive";
+const IGNORE: &str = "ignoreBlockedMessages";
+const TEST: &str = "regexHelper";
+
 struct Options {
-    #[setting(
-        key = "blockedWords", title = "Mots à masquer", multiline,
-        description = "Un mot ou motif par ligne ou séparé par des virgules. Liste locale à cette installation.",
-        default = ""
-    )]
     words: String,
-    #[setting(key = "useRegex", title = "Utiliser des expressions régulières Rust", default = false)]
     regex: bool,
-    #[setting(key = "caseSensitive", title = "Respecter les majuscules", default = false)]
     sensitive: bool,
-    #[setting(
-        key = "ignoreBlockedMessages", title = "Ignorer les nouveaux messages filtrés",
-        description = "Sinon, afficher un repère comme dans l’historique.", default = true
-    )]
     ignore_new: bool,
+}
+
+impl Options {
+    fn define() {
+        let switch = |default| SettingKind::Switch(SwitchSpec { default, holds: None });
+        define(&[
+            Spec {
+                key: WORDS.to_owned(), title: "Mots à masquer".to_owned(),
+                description: Some("Un mot ou motif par ligne ou séparé par des virgules. Liste locale à cette installation.".to_owned()),
+                kind: SettingKind::Multiline(String::new()),
+            },
+            Spec {
+                key: REGEX.to_owned(), title: "Utiliser des expressions régulières Rust".to_owned(),
+                description: None, kind: switch(false),
+            },
+            Spec {
+                key: SENSITIVE.to_owned(), title: "Respecter les majuscules".to_owned(),
+                description: None, kind: switch(false),
+            },
+            Spec {
+                key: TEST.to_owned(), title: tester::TITLE.to_owned(),
+                description: Some("Vérifie chaque motif sur un exemple sans l’envoyer ni l’enregistrer.".to_owned()),
+                kind: SettingKind::Button(None),
+            },
+            Spec {
+                key: IGNORE.to_owned(), title: "Ignorer les nouveaux messages filtrés".to_owned(),
+                description: Some("Sinon, afficher un repère comme dans l’historique.".to_owned()), kind: switch(true),
+            },
+        ]);
+    }
+
+    fn load() -> Self {
+        Self {
+            words: match get(WORDS) {
+                SettingValue::Text(words) => words,
+                _ => String::new(),
+            },
+            regex: matches!(get(REGEX), SettingValue::Switch(true)),
+            sensitive: matches!(get(SENSITIVE), SettingValue::Switch(true)),
+            ignore_new: !matches!(get(IGNORE), SettingValue::Switch(false)),
+        }
+    }
 }
 
 const CREATE: u32 = 1;
@@ -50,9 +89,18 @@ thread_local! {
 }
 
 fn configure(options: Options) -> Result<(), String> {
-    let Some(rules) = Rules::compile(&options.words, options.regex, options.sensitive, options.ignore_new)? else {
-        ACTIVE.set(None);
-        return Ok(());
+    let rules = match Rules::compile(&options.words, options.regex, options.sensitive, options.ignore_new) {
+        Ok(Some(rules)) => rules,
+        Ok(None) => {
+            ACTIVE.set(None);
+            return Ok(());
+        }
+        Err(error) => {
+            // A bad saved list must not prevent opening the tester after a restart.
+            let status = if ACTIVE.with_borrow(Option::is_some) { "Filtre inchangé" } else { "Filtre inactif" };
+            toast(&format!("{status}. {error}"));
+            return Ok(());
+        }
     };
     ACTIVE.with_borrow_mut(|current| {
         if let Some(active) = current {
@@ -115,20 +163,34 @@ struct MidnightcordBlockKeywords;
     platform: "desktop",
     enabled: false,
     grants: [rewrite, discord_write],
-    settings: Options,
     description: "Filtre localement les messages et aperçus contenant les mots de ton choix.",
     version: "0.1.0",
     author: "Midnightcord, port de BlockKeywords par catcraft et secp192k1",
 )]
 impl Plugin for MidnightcordBlockKeywords {
     async fn init() -> Result<(), String> {
+        Options::define();
         configure(Options::load())
     }
 
-    async fn setting_changed(_key: OptionsKey, options: Options) {
-        if let Err(error) = configure(options) {
+    async fn setting_changed(key: String, _value: SettingValue) {
+        if !matches!(key.as_str(), WORDS | REGEX | SENSITIVE | IGNORE) { return; }
+        tester::close();
+        if let Err(error) = configure(Options::load()) {
             toast(&format!("Filtre inchangé. {error}"));
         }
+    }
+
+    async fn setting_pressed(key: String) {
+        if key == TEST { tester::open(Options::load()); }
+    }
+
+    async fn account_switched(_user: u64) {
+        tester::close();
+    }
+
+    async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+        tester::handle(tag, event);
     }
 
     fn rewrite(tag: u32, payload: &Payload) -> Verdict {

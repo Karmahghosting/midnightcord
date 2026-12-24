@@ -8,4 +8,7 @@
 mod rules;
 
 #[cfg(target_arch = "wasm32")]
+mod tester;
+
+#[cfg(target_arch = "wasm32")]
 include!("plugin.rs");
