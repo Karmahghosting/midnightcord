@@ -55,7 +55,8 @@ function scopeFrom(ui: Host["ui"], context: SendContext | undefined) {
 }
 
 export function registerSecretGuard(host: Host, defaults: { enabled?: boolean; } = {},
-    transform?: (text: string, context?: SendContext) => string) {
+    transform?: (text: string, context?: SendContext) => string,
+    accepted?: (text: string, context?: SendContext) => string) {
     let active = true;
     let attempt: Attempt | undefined;
     const invalidate = () => { attempt = undefined; };
@@ -120,11 +121,15 @@ export function registerSecretGuard(host: Host, defaults: { enabled?: boolean; }
 
     const remove = host.messages.onSend((text, context) => {
         if (!active) return;
+        function finish(value: string) {
+            const result = accepted ? accepted(value, context) : value;
+            return result === text ? undefined : result;
+        }
         if (!settings.secretGuardEnabled) {
             invalidate();
             if (typeof text !== "string" || !transform) return;
             const next = transform(text, context);
-            return next === text ? undefined : next;
+            return finish(next);
         }
 
         const before = inspect(text);
@@ -139,7 +144,7 @@ export function registerSecretGuard(host: Host, defaults: { enabled?: boolean; }
         if (after === false) return false;
         if (!before.length && !after.length) {
             invalidate();
-            return next === text ? undefined : next;
+            return finish(next);
         }
 
         const kinds = [...new Set([...before, ...after])];
@@ -151,7 +156,7 @@ export function registerSecretGuard(host: Host, defaults: { enabled?: boolean; }
         if (attempt && fresh(attempt) && attempt.account === scope.account && attempt.channel === scope.channel && attempt.digest === digest) {
             if (!attempt.approved) return false;
             invalidate();
-            return next === text ? undefined : next;
+            return finish(next);
         }
         const current = { ...scope, digest, openedAt: Date.now(), approved: false };
         attempt = current;

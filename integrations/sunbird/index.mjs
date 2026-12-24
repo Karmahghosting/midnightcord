@@ -75,6 +75,7 @@ import { registerShowBadgesInChat } from "./show-badges-in-chat.mts";
 import { registerShowMeYourName } from "./show-me-your-name.mts";
 import { registerShowTimeoutDuration } from "./show-timeout-duration.mts";
 import { registerSignature } from "./signature.mts";
+import { registerSilentMessageToggle } from "./silent-message-toggle.mts";
 import { registerSpotifyIdleActivity, registerSpotifyVoicePlayback } from "./spotify-idle-activity.mts";
 import { registerStealthMode } from "./stealth-mode.mts";
 import { registerVoiceDownload } from "./voice-download.mts";
@@ -463,11 +464,14 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(registerReportServer(pluginHost, preferences.ReportServer), "reportServerEnabled");
 
     let outgoingText;
+    let silent;
     let timestamps;
     let signature;
     let ingtoninator;
     if (typeof host.messages?.onSend === "function") {
         outgoingText = registerOutgoingTextTools(pluginHost, preferences);
+        silent = registerSilentMessageToggle(pluginHost, preferences.SilentMessageToggle);
+        addModule(silent?.module, "silentMessageToggleEnabled");
         timestamps = registerSendTimestamps(pluginHost, preferences.SendTimestamps);
         const upperCase = registerWriteUpperCase(pluginHost, preferences.WriteUpperCase);
         const clearUrls = registerClearUrls(pluginHost, preferences.ClearURLs);
@@ -513,12 +517,16 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         addModule(signature.module, "signatureEnabled");
         addModule(noBulletPoints.module, "midnightcordHelperNoBulletPoints");
         addModule(ington.module, "ingtoninatorEnabled");
+        const accepted = (text, context) => {
+            if (!silent || (encryptedMessage && parseEncryptedMessage(text))) return text;
+            return silent.apply(text, context);
+        };
         if (typeof host.ui.toast === "function") {
-            addModule(registerSecretGuard(pluginHost, preferences.SecretGuard, transform), "secretGuardEnabled");
+            addModule(registerSecretGuard(pluginHost, preferences.SecretGuard, transform, accepted), "secretGuardEnabled");
         } else {
             host.messages.onSend((text, context) => {
                 if (typeof text !== "string") return;
-                const next = transform(text, context);
+                const next = accepted(transform(text, context), context);
                 if (next !== text) return next;
             });
         }
@@ -552,6 +560,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     stealthMode?.refresh();
     toolbox?.refresh();
     outgoingText?.refresh();
+    silent?.refresh();
     timestamps?.refresh?.();
     signature?.refresh();
     customCommands?.refresh();

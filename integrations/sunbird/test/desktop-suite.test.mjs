@@ -2498,6 +2498,21 @@ test("the native keyword editor writes through the bundled settings page", async
     assert.equal(JSON.parse(f.values.keywordNotifyRules)[0].regex, "livraison|colis");
 });
 
+test("the composer keeps silent mode for the next text accepted by SecretGuard", async () => {
+    let intercept;
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        onSend(handler) { intercept = handler; return () => {}; },
+        initialSettings: { silentMessageToggleEnabled: true, secretGuardEnabled: true }
+    });
+    const context = { currentUserId: account, channelId: "223456789012345678" };
+    const control = f.composer.find(item => item.label === "Activer l’envoi silencieux");
+    control.onPress(context);
+    const fake = Buffer.from("123456789012345678").toString("base64url") + ".AbC123.aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY";
+    assert.equal(intercept(fake, context), false);
+    assert.equal(intercept("bonjour", context), "@silent bonjour");
+    assert.equal(intercept("ensuite", context), undefined);
+});
+
 test("the bundled replacement editor writes the declared setting and changes the outgoing transform", async () => {
     let intercept;
     const f = await startFixture("desktop-suite-entry.mjs", {
