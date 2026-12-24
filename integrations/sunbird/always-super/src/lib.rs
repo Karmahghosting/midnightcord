@@ -8,5 +8,8 @@
 #[cfg(any(test, target_arch = "wasm32"))]
 mod gate;
 
+#[cfg(any(test, target_arch = "wasm32"))]
+mod animation;
+
 #[cfg(target_arch = "wasm32")]
 include!("plugin.rs");

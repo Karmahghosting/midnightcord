@@ -559,7 +559,9 @@ Le composant optionnel *dist/sunbird/Midnightcord-SilentTyping.wasm* masque ton 
 
 Le composant optionnel *dist/sunbird/Midnightcord-GifPaste.wasm* insère le lien d’un GIF dans le brouillon pour le modifier avant de l’envoyer.
 
-Pour **SuperReactionTweaks**, active *Midnightcord-AlwaysSuper.wasm* dans les réglages Sunbird. L’option **Utiliser les super-réactions par défaut** s’applique aux ajouts de réactions, raccourcis compris, sur un compte Nitro reconnu. Le client Discord décide de la disponibilité de la réaction. Le module libère le réglage quand le compte change ou perd son abonnement. Seule cette préférence peut être synchronisée avec ton accord. La limite des animations simultanées reste gérée par Discord.
+Pour **SuperReactionTweaks**, active *Midnightcord-AlwaysSuper.wasm* dans les réglages Sunbird. L’option **Utiliser les super-réactions par défaut** couvre les ajouts par le sélecteur et les raccourcis sur un compte Nitro reconnu. Seule cette préférence peut être synchronisée avec ton accord.
+
+Le bouton **Gérer les animations des émojis et super-réactions** ouvre un choix à confirmer pour le compte actif. Il modifie le [réglage d’accessibilité de Discord](https://support.discord.com/hc/fr/articles/12102061808663) commun aux émojis animés et aux super-réactions. Ce réglage persiste si tu désactives le plugin. L’ouverture, l’annulation et la restauration Cloud ne modifient jamais ce choix. Le nombre d’animations simultanées reste géré par Discord. Le contrôle de la commande de réglages échoue sur la 2.0.102170, où il faut utiliser directement les paramètres d’accessibilité de Discord.
 
 Le composant optionnel *dist/sunbird/Midnightcord-MoreQuickReactions.wasm* règle de 1 à 20 le nombre d’émojis de réaction rapide dans la barre au survol des messages. Un nombre entier dans cette plage peut être sauvegardé, restauré et synchronisé avec Classic après autorisation dans **Réglages des modules Rust**.
 
