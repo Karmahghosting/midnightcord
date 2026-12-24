@@ -3,7 +3,7 @@ import { isSnowflake } from "./portable-settings.mjs";
 
 type Message = {
     id?: string; channel_id?: string; guild_id?: string | null; author?: { id?: string; };
-    type?: number; flags?: number; mentions?: { id?: string; }[]; mention_everyone?: boolean;
+    type?: number; flags?: number; mentions?: { id?: string; }[]; mention_everyone?: boolean; content?: unknown;
 };
 type State = { accountId: string; kind: 1 | 3; hasUnread: boolean | null; };
 type Host = {

@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 
 import { registerPingNotifications } from "../ping-notifications.mts";
+import { registerPrivateNotifications } from "../private-notifications.mts";
 import { registerSmartPingFilters } from "../smart-ping-filters.mts";
 import { isPortableSmartPingKeywords } from "../smart-ping-rules.mjs";
 
@@ -104,6 +105,39 @@ function fixture(t, { defaults = { enabled: true }, hold, ping = false } = {}) {
         suppress(scope = guildScope, id = first, sender = author) { return smart.suppressAlert(scope, id, sender); }
     };
 }
+
+test("native DM silence follows selected pings without filtering unrelated users, accounts or messages", t => {
+    const f = fixture(t, { defaults: { enabled: true, blockedKeywords: "urgent", blockEveryone: true } });
+    let decision, kind = 1;
+    registerPrivateNotifications({
+        gateway: { messageCreate: "messages" },
+        hook(key, callback) { decision = callback.suppressNotification; },
+        stores: { privateMessageState: () => ({ accountId: account, kind, hasUnread: null }) }
+    }, f.smart.native);
+    const base = { id: first, channel_id: privateId, author: { id: author }, type: 0, content: "URGENT" };
+    const ping = { ...base, mentions: [{ id: account }] };
+    assert.equal(decision(base), false);
+    assert.equal(decision(ping), true);
+    assert.equal(decision({ ...ping, guild_id: guildId }), false);
+    assert.equal(decision({ ...ping, content: "||urgent||" }), false);
+    assert.equal(decision({ ...ping, content: "x".repeat(4200) + "urgent" }), false);
+    assert.equal(decision({ ...ping, mentions: [{ id: other }] }), false);
+    assert.equal(decision({ ...ping, flags: 1 << 6 }), false);
+    const everyone = { ...base, mention_everyone: true, content: "" };
+    assert.equal(decision(everyone), false);
+    kind = 3;
+    assert.equal(decision(everyone), true);
+    f.set("smartPingFiltersBlockEveryone", false);
+    assert.equal(decision(everyone), false);
+    f.set("smartPingFiltersBlockedUsers", author);
+    assert.equal(decision({ ...ping, content: "bonjour" }), true);
+    f.switchTo(other);
+    assert.equal(decision(ping), false);
+    f.switchTo(account);
+    f.unload();
+    assert.equal(decision(ping), false);
+    assert.deepEqual(f.queries, []);
+});
 
 test("uses bounded literal Classic keywords and keeps the alert for messages that did not actually mention the account", async t => {
     const f = fixture(t, { defaults: { enabled: true, blockedKeywords: " A+B, ÉTÉ, urgent " } });

@@ -11,6 +11,7 @@ import {
 import { type CachedChannelPermissions, cachePermissionChannel, cachePermissionSources, cachedChannelPermissionFields, effectiveCachedPermissions } from "./message-logger-library-cache.mts";
 import { isSnowflake, parseReplyMentionIds } from "./portable-settings.mjs";
 import { isPortableSmartPingKeywords, parseSmartPingKeywords } from "./smart-ping-rules.mjs";
+import type { PrivateNotificationFilter } from "./private-notifications.mts";
 
 export type SuppressMentionAlert = (scope: MessageLogPlace, messageId: string, authorId: string, channelKind?: unknown) => boolean | Promise<boolean>;
 type Settings = {
@@ -135,6 +136,31 @@ export function registerSmartPingFilters(host: Host, defaults: SmartPingPreferen
         try { return currentPlace()?.currentUserId === accountId; } catch { return false; }
     }
 
+    function matchesKeywords(content: unknown, selected: Rules) {
+        if (!selected.keywords.size) return false;
+        const text = readableKeywordText(content, maxSource).toLowerCase();
+        return text !== "" && [...selected.keywords].some(keyword => text.includes(keyword));
+    }
+
+    // At delivery time, the message has not reached the cache yet. Only use
+    // the already verified DM kind and the mentions targeting this account.
+    const native: PrivateNotificationFilter = {
+        enabled() {
+            if (!active || settings.smartPingFiltersEnabled !== true) return false;
+            const selected = rules();
+            return selected.general || selected.keywords.size > 0 || selected.users.size > 0;
+        },
+        suppress({ accountId, kind }, message, author) {
+            if (!foreground(accountId) || ((message.flags ?? 0) & hiddenOrSilent) !== 0) return false;
+            const selected = rules();
+            const general = kind === 3 && message.mention_everyone === true;
+            const direct = Array.isArray(message.mentions) && message.mentions.length <= 100
+                && message.mentions.some(mention => mention?.id === accountId);
+            return (general || direct) && (selected.users.has(author) || (general && selected.general)
+                || matchesKeywords(message.content, selected));
+        }
+    };
+
     async function check(scope: MessageLogPlace, args: string[], id: string, authorId: string, selected: Rules, version: number) {
         const byAuthor = selected.users.has(authorId);
         const proof = scope.guildId ? [scope.guildId.padStart(20, "0"), logCacheKey(scope.guildId, scope.accountId)] : ["", ""];
@@ -148,8 +174,7 @@ export function registerSmartPingFilters(host: Host, defaults: SmartPingPreferen
                 if (allowed === undefined || (allowed & viewChannel) !== viewChannel) return false;
             }
             if (byAuthor || (selected.general && row.general === 1)) return true;
-            const text = readableKeywordText(row.content, maxSource).toLowerCase();
-            return text !== "" && [...selected.keywords].some(keyword => text.includes(keyword));
+            return matchesKeywords(row.content, selected);
         } catch { return false; }
     }
 
@@ -171,5 +196,5 @@ export function registerSmartPingFilters(host: Host, defaults: SmartPingPreferen
 
     host.onAccountSwitch(accountId => { expectedAccount = accountId; invalidate(); });
     host.onUnload(() => { active = false; invalidate(); });
-    return { suppressAlert, module: { title: "SmartPingFilters", description: "Filtre les alertes Midnightcord de mentions selon tes mots, tes auteurs et les mentions générales." } };
+    return { native, suppressAlert, module: { title: "SmartPingFilters", description: "Filtre les alertes de mentions selon tes mots, les auteurs et les mentions générales. Inclut les alertes natives des MP sur Sunbird compatible." } };
 }
