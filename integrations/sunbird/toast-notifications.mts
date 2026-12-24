@@ -345,7 +345,7 @@ export function registerToastNotifications(
             if (typeof type !== "number") return;
             const source = contextLabel.get(type);
             if (!source || (type === 1 && !settings.toastNotificationsDirect) || (type === 3 && !settings.toastNotificationsGroups)) return;
-            if (suppressMention && (await suppressMention(scope, id, authorId) || !current())) return;
+            if (suppressMention && (await suppressMention(scope, id, authorId, type) || !current())) return;
             if (allowAlert?.(owner, authorId, id) === false) return;
             recent.add(key);
             if (recent.size > maxRecent) recent.delete(recent.values().next().value!);

@@ -12,7 +12,7 @@ import { type CachedChannelPermissions, cachePermissionChannel, cachePermissionS
 import { isSnowflake, parseReplyMentionIds } from "./portable-settings.mjs";
 import { isPortableSmartPingKeywords, parseSmartPingKeywords } from "./smart-ping-rules.mjs";
 
-export type SuppressMentionAlert = (scope: MessageLogPlace, messageId: string, authorId: string) => boolean | Promise<boolean>;
+export type SuppressMentionAlert = (scope: MessageLogPlace, messageId: string, authorId: string, channelKind?: unknown) => boolean | Promise<boolean>;
 type Settings = {
     readonly smartPingFiltersEnabled: boolean;
     readonly smartPingFiltersBlockedKeywords: string;

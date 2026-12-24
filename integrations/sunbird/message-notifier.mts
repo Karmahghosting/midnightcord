@@ -16,7 +16,7 @@ type Incoming = {
     guild_id?: unknown;
     author?: { id?: unknown; global_name?: unknown; username?: unknown; };
 };
-type Location = { channelName?: unknown; guildName?: unknown; };
+type Location = { channelName?: unknown; guildName?: unknown; channelKind?: unknown; };
 
 interface Host {
     settings: { define(schema: {
@@ -39,6 +39,7 @@ const maxNotifications = 5;
 // IDs and names only, scoped to the cache of the account in front.
 const visibleMessageQuery = `
 SELECT
+    CASE WHEN json_valid(CAST(c.v AS TEXT)) THEN json_extract(CAST(c.v AS TEXT), '$.type') END AS channelKind,
     CASE WHEN json_valid(CAST(c.v AS TEXT))
         THEN substr(json_extract(CAST(c.v AS TEXT), '$.name'), 1, 100) END AS channelName,
     (SELECT substr(COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'),
@@ -143,7 +144,7 @@ export function registerMessageNotifier(host: Host, defaults: { enabled?: boolea
         try {
             const location = await readLocation(id, channel, guildId, authorId, start.account);
             if (!location || !current()) return;
-            if (suppressMention && (await suppressMention({ accountId: start.account, guildId, channelId: channel }, id, authorId) || !current())) return;
+            if (suppressMention && (await suppressMention({ accountId: start.account, guildId, channelId: channel }, id, authorId, location.channelKind) || !current())) return;
             if (allowAlert?.(start.account, authorId, id) === false) return;
             const channelName = label(location.channelName);
             const guildName = label(location.guildName);

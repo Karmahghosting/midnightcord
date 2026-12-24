@@ -13,7 +13,7 @@ type SettingSpec = { title: string; onChange(): void; } & (
 );
 type Incoming = { id?: unknown; channel_id?: unknown; guild_id?: unknown; };
 type Entry = { id: string; channelId: string; guildId?: string; author: string; snippet: string; };
-type Row = { authorId?: unknown; author?: unknown; bot?: unknown; content?: unknown; embeds?: unknown; flags?: unknown; };
+type Row = { authorId?: unknown; author?: unknown; bot?: unknown; content?: unknown; embeds?: unknown; flags?: unknown; channelKind?: unknown; };
 type Button = { label: string; onPress(): void; };
 
 interface Host {
@@ -53,6 +53,7 @@ WITH message AS (
     FROM channels WHERE k = ?2
 )
 SELECT
+    json_extract(channel.doc, '$.type') AS channelKind,
     CAST(json_extract(message.doc, '$.author.id') AS TEXT) AS authorId,
     substr(COALESCE(json_extract(message.doc, '$.author.global_name'), json_extract(message.doc, '$.author.username')), 1, 120) AS author,
     COALESCE(json_extract(message.doc, '$.author.bot'), 0) AS bot,
@@ -211,7 +212,7 @@ export function registerKeywordNotify(host: Host, defaults: { enabled?: boolean;
             }
             historyStore.set(historyKey(account), [{ id, channelId, guildId: guildId ?? undefined, author, snippet }, ...previous]
                 .slice(0, historyLimit(settings.keywordNotifyAmount)));
-            if (suppressMention && (await suppressMention({ accountId: account, channelId, guildId: guildId ?? null }, id, row.authorId) || !current())) return;
+            if (suppressMention && (await suppressMention({ accountId: account, channelId, guildId: guildId ?? null }, id, row.authorId, row.channelKind) || !current())) return;
             if (allowAlert?.(account, row.authorId, id) === false) return;
             const dismissNotification = notify({
                 title, body: "Un message reçu correspond à tes règles.",

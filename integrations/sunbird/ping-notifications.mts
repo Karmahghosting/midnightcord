@@ -223,7 +223,7 @@ export function registerPingNotifications(host: Host, defaults: {
             const direct = !reply && ordinary && mentioned === 1 && settings.pingNotificationsMentions === true;
             const dm = ordinary && (type === 1 || type === 3) && settings.pingNotificationsDms === true;
             if (!forced && !direct && !dm) return;
-            if (suppressMention && (await suppressMention({ accountId: owner, guildId: guild ?? null, channelId: channel }, id, authorId) || !current())) return;
+            if (suppressMention && (await suppressMention({ accountId: owner, guildId: guild ?? null, channelId: channel }, id, authorId, type) || !current())) return;
             if (allowAlert?.(owner, authorId, id) === false) return;
             const close = notify({
                 title: forced ? "Nouvelle réponse Discord" : direct ? "Nouvelle mention Discord" : "Nouveau message privé Discord",

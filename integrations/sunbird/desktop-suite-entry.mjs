@@ -60,6 +60,7 @@ import { registerMessageLinkEmbeds } from "./message-link-embeds.mts";
 import { registerMessageLogger } from "./message-logger.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
 import { registerOnePingPerDm } from "./one-ping-per-dm.mts";
+import { registerNoDmWhileStreaming } from "./no-dm-while-streaming.mts";
 import { registerMessagePeek } from "./message-peek.mts";
 import { registerMicLoopbackTester } from "./mic-loopback-tester.mts";
 import { registerMidnightcordAI } from "./midnightcord-ai.mts";
@@ -166,8 +167,10 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const smartPing = registerSmartPingFilters(host, preferences.SmartPingFilters);
     const onePing = registerOnePingPerDm(host, preferences.OnePingPerDM);
     const channelNames = registerCleanChannelName(host, preferences.CleanChannelName);
-    const suppressAlert = onePing ? async (scope, message, author) =>
-        await smartPing?.suppressAlert(scope, message, author) || onePing.suppress(scope, message, author) : smartPing?.suppressAlert;
+    const streamDms = registerNoDmWhileStreaming(host, preferences.NoDMWhileStreaming, privacyShield?.isSharing);
+    const suppressAlert = async (scope, message, author, channelKind) =>
+        Boolean(await smartPing?.suppressAlert(scope, message, author) || await onePing?.suppress(scope, message, author)
+            || streamDms?.suppress(scope, channelKind));
     const messageNotificationsHost = privacyShield ? { ...host, ui: privacyShield.ui } : host;
     const pingNotifications = registerPingNotifications(messageNotificationsHost, preferences.PingNotifications,
         preferences.ReplyPingControl, quietHours?.allowAlert, suppressAlert);
@@ -248,6 +251,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [messageLogger, "messageLoggerEnabled"],
         [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier, quietHours?.allowAlert, suppressAlert), "messageNotifierEnabled"],
         [onePing?.module, "onePingPerDmEnabled"],
+        [streamDms?.module, "noDmWhileStreamingEnabled"],
         [registerMessagePeek(host, preferences.MessagePeek, privacyShield?.mayShowMessagePreviews), "messagePeekEnabled"],
         [registerMicLoopbackTester(host, micLoopbackLibrary, preferences.MicLoopbackTester), "micLoopbackTesterEnabled"],
         [ai, "midnightcordAIEnabled"],

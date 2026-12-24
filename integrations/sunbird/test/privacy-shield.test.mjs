@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { registerPrivacyShield } from "../privacy-shield.mts";
+import { registerNoDmWhileStreaming } from "../no-dm-while-streaming.mts";
 
 const owner = "123456789012345678";
 const other = "223456789012345678";
@@ -50,6 +51,40 @@ function fixture(preferences, changeHost = () => {}) {
 function voice(value = {}) {
     return { user_id: owner, channel_id: channel, session_id: streamSession, self_stream: true, ...value };
 }
+
+test("private alerts follow the foreground share independently of the PrivacyShield switch", () => {
+    const f = fixture();
+    const scope = { accountId: owner, guildId: null, channelId: channel };
+    const settings = {};
+    const plugin = registerNoDmWhileStreaming({ settings: { define(schema) {
+        Object.assign(settings, Object.fromEntries(Object.entries(schema).map(([key, spec]) => [key, spec.default])));
+        return settings;
+    } } }, { enabled: true }, f.shield.isSharing);
+    assert.equal(plugin.suppress(scope, 1), false);
+    f.emit("voice", voice({ user_id: other }));
+    assert.equal(plugin.suppress(scope, 1), false);
+    f.emit("voice", voice());
+    assert.equal(f.shield.mayShowMessagePreviews(), true);
+    assert.equal(plugin.suppress(scope, 1), true);
+    assert.equal(plugin.suppress(scope, 3), false);
+    settings.noDmWhileStreamingGroups = true;
+    assert.equal(plugin.suppress(scope, 3), true);
+    assert.equal(plugin.suppress(scope, undefined), false);
+    assert.equal(plugin.suppress({ ...scope, guildId: other }, 1), false);
+    assert.equal(plugin.suppress({ ...scope, accountId: other }, 1), false);
+    settings.noDmWhileStreamingEnabled = false;
+    assert.equal(plugin.suppress(scope, 1), false);
+    settings.noDmWhileStreamingEnabled = true;
+    f.emit("voice", voice({ self_stream: false }));
+    assert.equal(plugin.suppress(scope, 1), false);
+    f.emit("voice", voice());
+    f.switchTo(other);
+    f.switchTo(owner);
+    assert.equal(plugin.suppress(scope, 1), false);
+    f.emit("voice", voice());
+    f.unload();
+    assert.equal(plugin.suppress(scope, 1), false);
+});
 
 test("PrivacyShield registers only when the documented native notification and voice observation interfaces are available", () => {
     for (const change of [
