@@ -60,6 +60,7 @@ import { registerMessageLinkEmbeds } from "./message-link-embeds.mts";
 import { registerMessageLogger } from "./message-logger.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
 import { registerOnePingPerDm } from "./one-ping-per-dm.mts";
+import { registerPrivateNotifications } from "./private-notifications.mts";
 import { registerNoDmWhileStreaming } from "./no-dm-while-streaming.mts";
 import { registerMessagePeek } from "./message-peek.mts";
 import { registerMicLoopbackTester } from "./mic-loopback-tester.mts";
@@ -166,6 +167,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const quietHours = registerQuietHoursAlerts(host, undefined, { quietDigest: preferences.QuietHours?.quietDigest });
     const smartPing = registerSmartPingFilters(host, preferences.SmartPingFilters);
     const onePing = registerOnePingPerDm(host, preferences.OnePingPerDM);
+    registerPrivateNotifications(host, onePing?.native);
     const channelNames = registerCleanChannelName(host, preferences.CleanChannelName);
     const streamDms = registerNoDmWhileStreaming(host, preferences.NoDMWhileStreaming, privacyShield?.isSharing);
     const suppressAlert = async (scope, message, author, channelKind) =>

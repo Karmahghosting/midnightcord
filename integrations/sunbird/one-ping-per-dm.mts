@@ -2,6 +2,7 @@
 import { logCacheDocument, logCacheKey, logScopeArgs, verifiedPrivateLogChannel, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake, parseReplyMentionIds } from "./portable-settings.mjs";
 import type { SuppressMentionAlert } from "./smart-ping-filters.mts";
+import type { PrivateNotificationFilter } from "./private-notifications.mts";
 
 type Mode = "both_dms" | "user_dm" | "group_dm";
 type Defaults = { enabled?: boolean; channelToAffect?: Mode; allowMentions?: boolean; allowEveryone?: boolean; ignoreUsers?: string; };
@@ -50,7 +51,7 @@ export function registerOnePingPerDm(host: Host, defaults: Defaults = {}) {
     let generation = 0;
     const changed = () => { generation++; };
     const settings = host.settings.define({
-        onePingPerDmEnabled: { type: "switch", title: "Une seule alerte Midnightcord par conversation non lue", default: defaults.enabled === true, onChange: changed },
+        onePingPerDmEnabled: { type: "switch", title: "Une seule alerte par conversation non lue", default: defaults.enabled === true, onChange: changed },
         onePingPerDmMode: { type: "select", title: "Conversations concernées", options: modes,
             default: modes.some(m => m.value === defaults.channelToAffect) ? defaults.channelToAffect : "both_dms", onChange: changed },
         onePingPerDmMentions: { type: "switch", title: "Toujours signaler mes mentions", default: defaults.allowMentions === true, onChange: changed },
@@ -60,6 +61,21 @@ export function registerOnePingPerDm(host: Host, defaults: Defaults = {}) {
     });
     host.onAccountSwitch(changed);
     host.onUnload(() => { active = false; changed(); });
+    function applies(kind: number, mentioned: boolean, everyone: boolean) {
+        const mode = settings.onePingPerDmMode;
+        return (mode === "both_dms" || (kind === 1 && mode === "user_dm") || (kind === 3 && mode === "group_dm"))
+            && !(settings.onePingPerDmMentions && mentioned) && !(kind === 3 && settings.onePingPerDmEveryone && everyone);
+    }
+    const native: PrivateNotificationFilter = {
+        enabled: () => active && settings.onePingPerDmEnabled,
+        suppress({ accountId, kind, hasUnread }, message, author) {
+            if (hasUnread !== true) return false;
+            const exempt = parseReplyMentionIds(settings.onePingPerDmIgnoreUsers);
+            if (!exempt || exempt.has(author)) return false;
+            const mentioned = message.mentions?.some(user => user.id === accountId) === true;
+            return applies(kind, mentioned, message.mention_everyone === true);
+        }
+    };
     const suppress: SuppressMentionAlert = async (scope, message, author) => {
         if (!active || !settings.onePingPerDmEnabled || scope.guildId !== null || !isSnowflake(message) || !isSnowflake(author)
             || scope.accountId === author) return false;
@@ -72,10 +88,8 @@ export function registerOnePingPerDm(host: Host, defaults: Defaults = {}) {
             const [row] = await stores.sql<{ kind: number; suppress: number; mentioned: number; everyone: number; }>(unreadQuery, ...args,
                 logCacheKey(scope.channelId, message), scope.channelId.padStart(20, "0"), message, author);
             if (before !== generation || host.ui.currentPlace?.().currentUserId !== scope.accountId || row?.suppress !== 1) return false;
-            const mode = settings.onePingPerDmMode;
-            return (mode === "both_dms" || (row.kind === 1 && mode === "user_dm") || (row.kind === 3 && mode === "group_dm"))
-                && !(settings.onePingPerDmMentions && row.mentioned === 1) && !(row.kind === 3 && settings.onePingPerDmEveryone && row.everyone === 1);
+            return applies(row.kind, row.mentioned === 1, row.everyone === 1);
         } catch { return false; }
     };
-    return { suppress, module: { title: "OnePingPerDM", description: "Filtre les alertes Midnightcord successives jusqu’à la lecture du MP." } };
+    return { native, suppress, module: { title: "OnePingPerDM", description: "Limite les alertes successives jusqu’à la lecture du MP. Sur Sunbird compatible, les MP suivants sont marqués silencieux localement." } };
 }
