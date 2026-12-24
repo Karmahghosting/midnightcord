@@ -345,6 +345,67 @@ test("does not mistake the initial peer names in a native voice batch for arriva
     f.stop();
 });
 
+test("stage narration is opt-in and follows speaker transitions, ignoring the audience and stale departures", async () => {
+    const f = fixture({ kind: 13 });
+    assert.equal(f.schema.vcNarratorStages.default, false);
+    f.set("vcNarratorStages", true);
+    f.set("vcNarratorEnabled", true);
+    f.ready();
+    f.batch([voice(acct, channel, { suppress: true }), voice(peer, channel, { suppress: true })]);
+    await flush();
+    assert.deepEqual(f.speaks().map(row => row.text), ["Tu as rejoint la scène"]);
+    f.voice(voice(peer, null, { suppress: true }));
+    f.voice(voice(peer));
+    f.voice(voice(peer, channel, { suppress: true }));
+    await flush();
+    assert.equal(f.speaks().length, 1);
+    f.voice(voice(peer, channel, { suppress: false }));
+    f.voice(voice(peer, channel, { suppress: false }));
+    f.voice(voice(peer, null, { session_id: "stale" }));
+    await flush();
+    assert.equal(f.speaks().at(-1).text, "Chloé a rejoint la scène");
+    f.voice(voice(peer, channel, { suppress: true }));
+    f.voice(voice(peer, null));
+    await flush();
+    assert.equal(f.speaks().length, 3);
+    assert.equal(f.speaks().at(-1).text, "Chloé a quitté la scène");
+    f.set("vcNarratorStages", false);
+    f.voice(voice(peer, channel, { suppress: false }));
+    await flush();
+    assert.equal(f.speaks().length, 3);
+    f.stop();
+});
+
+test("stage speaker names require the current session and remain subject to the room check", async () => {
+    for (const config of [{ hidden: true }, { dbOwner: other }, {}]) {
+        const f = fixture({ kind: 13, ...config });
+        f.set("vcNarratorStages", true);
+        f.set("vcNarratorEnabled", true);
+        f.ready();
+        f.voice(voice(acct));
+        await flush();
+        if (!Object.keys(config).length) f.event("channelDelete", { id: channel });
+        f.voice(voice(peer, channel, { suppress: false }));
+        await flush();
+        assert.ok(!f.speaks().some(row => row.text.includes("Chloé")));
+        f.stop();
+    }
+});
+
+test("a stage update racing the room lookup cancels the pending arrival", async () => {
+    const lookup = deferred();
+    const f = fixture({ kind: 13, lookup });
+    f.set("vcNarratorStages", true);
+    f.set("vcNarratorEnabled", true);
+    f.ready();
+    f.voice(voice(acct));
+    f.event("channelUpdate", { id: channel });
+    lookup.finish();
+    await flush();
+    assert.deepEqual(f.calls, []);
+    f.stop();
+});
+
 test("fails closed for stage channels, hidden rooms, foreign databases and unmatched sessions", async () => {
     for (const variant of [{ kind: 13 }, { hidden: true }, { dbOwner: other }, { sessionMismatch: true }]) {
         const f = fixture(variant);

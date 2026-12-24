@@ -11,6 +11,7 @@ import { isPortableNarratorStateCooldownMs } from "./portable-settings.mjs";
 type Name = { username: string; display: string; nickname: string; };
 type Voice = {
     user: string; guild: string | null; channel: string | null; session?: string;
+    suppressed?: boolean;
     mute?: boolean; deaf?: boolean; effectiveMute?: boolean; effectiveDeaf?: boolean; stream?: boolean;
     name?: Name;
 };
@@ -30,6 +31,7 @@ type Setting = {
     | { type: "button"; onPress(): void; });
 type Room = {
     account: string; guild: string | null; channel: string; verified: boolean; title?: string;
+    stage?: boolean;
     self: Voice; peers: Map<string, Voice>; arrival: "join" | "move"; speechError?: true;
     lastStateNotices: Map<string, Partial<Record<StateField, StateNotice>>>;
     privateCall?: PrivateCall & {
@@ -83,7 +85,7 @@ FROM owner CROSS JOIN channel
 WHERE JSON_TYPE(owner.doc, '$.id') = 'text' AND JSON_EXTRACT(owner.doc, '$.id') = ?1
     AND JSON_TYPE(channel.doc, '$.id') = 'text' AND JSON_EXTRACT(channel.doc, '$.id') = ?3
     AND (JSON_EXTRACT(channel.doc, '$.guild_id') IS NULL OR JSON_EXTRACT(channel.doc, '$.guild_id') = ?4)
-    AND JSON_TYPE(channel.doc, '$.type') = 'integer' AND JSON_EXTRACT(channel.doc, '$.type') = 2
+    AND JSON_TYPE(channel.doc, '$.type') = 'integer' AND JSON_EXTRACT(channel.doc, '$.type') IN (2, 13)
     AND COALESCE(JSON_TYPE(channel.doc, '$.hidden'), 'false') IN ('null', 'false')
     AND COALESCE(JSON_TYPE(channel.doc, '$.deleted'), 'false') IN ('null', 'false')
     AND COALESCE(JSON_TYPE(channel.doc, '$.deleted_at'), 'null') = 'null'
@@ -187,6 +189,7 @@ function eventVoice(data: unknown): Voice | undefined {
         channel: typeof row.channel_id === "string" ? row.channel_id : null,
         guild: typeof row.guild_id === "string" ? row.guild_id : null,
         session, mute, deaf, stream,
+        suppressed: boolean(row.suppress),
         effectiveMute: effectiveVoiceState(mute, row.mute),
         effectiveDeaf: effectiveVoiceState(deaf, row.deaf),
         name: nameFor(row.user_id, object(row.member)?.user, row.member)
@@ -251,6 +254,11 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
             type: "switch", default: false, title: "Annoncer les événements de mon appel vocal",
             description: "Le narrateur identifie ta session à la connexion de Discord. Après avoir chargé le paquet Sunbird, reconnecte ton compte. La suite et le paquet autonome partagent une seule voix active.",
             onChange() { loadUnavailable = false; resetRoom(); }
+        },
+        vcNarratorStages: {
+            type: "switch", default: false, title: "Annoncer les intervenants des conférences",
+            description: "Pendant une scène que tu as rejointe, le narrateur ignore les arrivées du public.",
+            onChange() { if (room?.stage) resetRoom(); }
         },
         vcNarratorVolume: { type: "number", default: 1, title: "Volume de la narration (0 à 1)", onChange: cancelSpeech },
         vcNarratorRate: { type: "number", default: 1, title: "Vitesse de la narration (0,1 à 10)", onChange: cancelSpeech },
@@ -434,7 +442,9 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
         };
         const fallback = self && !sayName && template === examples[event][1]
             ? (event === "join" ? "Tu as rejoint l’appel" : event === "move" ? "Tu as changé de salon" : undefined) : undefined;
-        const sentence = words(fallback ?? template.replace(/\{\{(USER|DISPLAY_NAME|NICKNAME|CHANNEL)\}\}/g,
+        const phrase = scope.stage && template === examples[event][1]
+            ? (fallback ?? template).replace("l’appel", "la scène") : fallback ?? template;
+        const sentence = words(phrase.replace(/\{\{(USER|DISPLAY_NAME|NICKNAME|CHANNEL)\}\}/g,
             (_match, field: keyof typeof tokens) => tokens[field]), 180);
         if (sentence) enqueue({ account: scope.account, room: scope, text: sentence });
     }
@@ -543,7 +553,16 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
                 const rows = await sql(vcNarratorRoomSql, scope.account, logCacheKey(scope.guild, scope.channel), scope.channel, scope.guild);
                 if (room !== scope || account() !== scope.account || settings.vcNarratorEnabled !== true) return;
                 const channel = rows.length === 1 ? rows[0] : undefined;
-                if (channel?.owner !== scope.account || channel.id !== scope.channel || channel.guild !== scope.guild || channel.type !== 2) return resetRoom();
+                if (channel?.owner !== scope.account || channel.id !== scope.channel || channel.guild !== scope.guild
+                    || (channel.type !== 2 && !(channel.type === 13 && settings.vcNarratorStages === true))) return resetRoom();
+                scope.stage = channel.type === 13;
+                if (scope.stage) {
+                    // A join batch can arrive before the channel lookup completes.
+                    // Only confirmed speakers may subsequently produce a departure notice.
+                    for (const [user, peer] of scope.peers) {
+                        if (!peer.session || peer.suppressed !== false) scope.peers.delete(user);
+                    }
+                }
                 scope.title = words(channel.name, 64);
             }
             scope.verified = true;
@@ -585,6 +604,18 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
         if (scope.guild === null && (!privateName || !row.session)) return;
         const before = scope.peers.get(row.user);
         const inside = row.channel === scope.channel;
+        if (scope.stage) {
+            if (settings.vcNarratorStages !== true || !row.session) return;
+            if (inside && row.suppressed !== false) {
+                if (row.suppressed === true && before?.session === row.session) {
+                    scope.peers.delete(row.user);
+                    scope.lastStateNotices.delete(row.user);
+                    if (!initial) announce(scope, "leave", row.name ?? before.name);
+                }
+                return;
+            }
+            if (!inside && before?.session !== row.session) return;
+        }
         if (inside) {
             if (!before && scope.peers.size >= maxPeers) return;
             const sameSession = row.session && before?.session === row.session;
@@ -759,7 +790,8 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
     ] as const) {
         if (signal == null) continue;
         host.on(signal, (data, ok) => {
-            if (ok === true && room?.guild === null && object(data)?.[key] === room.channel) resetRoom();
+            if (ok !== true || !room || object(data)?.[key] !== room.channel) return;
+            if (room.guild === null || (key === "id" && (room.stage || !room.verified || signal === gateway.channelDelete))) resetRoom();
         });
     }
     host.onAccountSwitch(id => {
