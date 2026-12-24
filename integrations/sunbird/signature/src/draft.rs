@@ -52,6 +52,12 @@ pub fn signature(header: &str, body: &str) -> Option<String> {
 }
 
 pub fn append(text: &str, signature: &str) -> Option<String> {
+    // Securecord envelopes must remain intact, just as in the JS sending pipeline.
+    let envelope = text.trim();
+    if (envelope.starts_with("SC:") && envelope.ends_with(":SC"))
+        || (envelope.starts_with("🔒SECURE:") && envelope.ends_with(":ENDSECURE")) {
+        return None;
+    }
     if text.trim().is_empty() || signature.trim().is_empty() || text == signature
         || text.strip_suffix(signature).is_some_and(|s| s.ends_with('\n'))
         || text.encode_utf16().take(2001).count() + 1 + signature.encode_utf16().count() > 2000 {
@@ -70,6 +76,8 @@ mod tests {
         assert_eq!(append("Salut", body).as_deref(), Some("Salut\n> Bonsoir\n🌙"));
         assert_eq!(append("Salut\n> Bonsoir\n🌙", body), None);
         assert_eq!(append(body, body), None);
+        assert_eq!(append("SC:payload:SC", body), None);
+        assert_eq!(append(" 🔒SECURE:payload:ENDSECURE ", body), None);
         assert_eq!(append(" \n", body), None);
         assert!(append(&"🌙".repeat(999), "x").is_some());
         assert!(append(&"🌙".repeat(999), "🌙").is_none());

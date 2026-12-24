@@ -563,6 +563,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     silent?.refresh();
     timestamps?.refresh?.();
     signature?.refresh();
+    encryptedMessage?.refresh();
     customCommands?.refresh();
     ingtoninator?.refresh();
     pinIcon?.refresh();

@@ -37,9 +37,11 @@ interface Host {
             encryptedMessageOpenSession?: SettingButton;
             encryptedMessageEncryptFile?: SettingButton;
             encryptedMessageCompose?: SettingButton;
+            encryptedMessageComposerButton?: Switch;
             encryptedMessageCloseSession: SettingButton;
         }): {
             readonly encryptedMessageEnabled: boolean;
+            readonly encryptedMessageComposerButton?: boolean;
             readonly encryptedMessageIterations: string;
             readonly encryptedMessageUrlSafeBase64: boolean;
             readonly encryptedMessageAcceptLegacy: boolean;
@@ -55,6 +57,7 @@ interface Host {
     };
     ui: {
         currentPlace?(): Context;
+        addComposerButton?(options: { icon: string; label: string; backpackId: string; backpackLabel: string; onPress(context: Context): void; }): () => void;
         chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         insertComposerForForeground?(options: { accountId: string; channelId: string; text: string; }): Promise<boolean>;
         addMessageAction(options: { label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void; }): Unregister;
@@ -138,11 +141,15 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
     let view: { guard: ChannelGuard; page: Page; } | undefined;
     let picker: { scope: Scope; } | undefined;
     let inserting = false;
+    let removeComposer: (() => void) | undefined;
     const compose = ui.supportsRevocablePageInput === true
         ? { label: "Composer un message chiffré", onPress: openComposer }
         : undefined;
     const settings = host.settings.define({
-        encryptedMessageEnabled: { type: "switch", title: "Messages chiffrés", default: defaults.enabled === true, onChange: reset },
+        encryptedMessageEnabled: { type: "switch", title: "Messages chiffrés", default: defaults.enabled === true, onChange() { reset(); refresh(); } },
+        ...(compose && ui.addComposerButton && ui.supportsRevocablePageOnClose && { encryptedMessageComposerButton: {
+            type: "switch" as const, title: "Afficher le cadenas dans la barre de saisie", default: false, onChange: refresh
+        } }),
         encryptedMessageIterations: {
             type: "select", title: "Itérations PBKDF2",
             default: String(isEncryptedMessageIterations(defaults.pbkdf2Iterations) ? defaults.pbkdf2Iterations : defaultEncryptedMessageIterations),
@@ -226,6 +233,25 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
         displayed = view = { guard, page };
         void wait(duration).then(expire, expire);
         return displayed;
+    }
+
+    function refresh() {
+        removeComposer?.();
+        removeComposer = undefined;
+        if (!enabled() || !compose || !ui.addComposerButton || !ui.supportsRevocablePageOnClose
+            || !settings.encryptedMessageComposerButton) return;
+        const mounted = ui.addComposerButton({
+            label: compose.label, backpackId: "EncryptedMessage", backpackLabel: "Message chiffré",
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/></svg>',
+            onPress(ctx) {
+                const scope = scopeFrom(getPlace());
+                if (mounted !== removeComposer || !scope || !isHere(scope)
+                    || (ctx?.channelId != null && ctx.channelId !== scope.channel)
+                    || (ctx?.currentUserId != null && ctx.currentUserId !== scope.account)) return;
+                openComposer();
+            }
+        });
+        removeComposer = mounted;
     }
 
     function openComposer() {
@@ -465,10 +491,12 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
     host.onAccountSwitch(id => {
         account = id;
         reset();
+        refresh();
     });
     host.onUnload(() => {
         active = false;
         reset();
+        refresh();
         removeAction?.();
         removeCommand?.();
     });
@@ -479,6 +507,7 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
             ? "Prépare des messages chiffrés depuis la saisie native ou un fichier local. Déchiffre-les depuis le menu d’un message."
             : "Prépare des messages chiffrés depuis un fichier local et les déchiffre depuis le menu d’un message.",
         enabledSetting: "encryptedMessageEnabled",
+        refresh,
         ...(compose && { buttons: [compose] })
     };
 }

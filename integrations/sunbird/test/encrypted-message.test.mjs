@@ -30,6 +30,7 @@ function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands
     const replies = [];
     const toasts = [];
     const timers = [];
+    const composer = new Set();
     let registrations = 0;
     const host = {
         settings: { define(values) {
@@ -40,6 +41,7 @@ function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands
         } },
         commands: commands ? { register(value) { command = value; registrations++; return () => { registrations--; }; } } : undefined,
         ui: {
+            addComposerButton(button) { composer.add(button); return () => composer.delete(button); },
             currentPlace: () => place,
             chooseLocalFile,
             ...(nativeInput && { supportsRevocablePageInput: true }),
@@ -69,6 +71,7 @@ function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands
     }
     return {
         pages, copied, replies, toasts, timers, file, action, unload, module, schema,
+        composer,
         setPlace(next) { place = { ...place, ...next }; },
         switchAccount(next) { place = { ...place, currentUserId: next }; changeAccount(next); },
         toggle(value) { prefs.encryptedMessageEnabled = value; schema.encryptedMessageEnabled.onChange(); },
@@ -183,6 +186,25 @@ test("the native compose action accepts one Unicode line and copies only a Class
     assert.equal(decoder.decode(decryptMessageBytes(crypto, encoder.encode(password), f.copied[0])), text);
     input.onSubmit("Ancien champ");
     assert.equal(f.pages.length, 2);
+});
+
+test("the optional composer lock follows the active session and revokes stale controls", async () => {
+    const f = fixture(undefined, { commands: false, nativeInput: true, nativeClose: true, async chooseLocalFile() { return encoder.encode(password); } });
+    f.module.refresh();
+    assert.equal(f.composer.size, 0);
+    f.set("encryptedMessageComposerButton", true);
+    const [button] = f.composer;
+    button.onPress({ channelId: channel, currentUserId: account });
+    assert.equal(f.pages.length, 0);
+    await f.setting("OpenSession");
+    button.onPress({ channelId: account });
+    assert.equal(f.pages.length, 0);
+    button.onPress({ channelId: channel, currentUserId: account });
+    assert.equal(f.pages.length, 1);
+    f.toggle(false);
+    assert.equal(f.composer.size, 0);
+    button.onPress({});
+    assert.equal(f.pages.length, 1);
 });
 
 const insertLabel = "Insérer le texte chiffré dans le brouillon";
