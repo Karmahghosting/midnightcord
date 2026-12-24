@@ -1,6 +1,6 @@
 /* Midnightcord port of CleanChannelName by AutumnVN. SPDX-License-Identifier: GPL-3.0-or-later */
 
-import { logCacheDocument, logCacheKey, type MessageLogStores } from "./message-log-cache-scope.mts";
+import { logCacheDocument, logCacheKey, messageLogCacheRetryMs, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 export type ChannelNameFormatter = (name: string, kind: number) => string;
@@ -59,25 +59,43 @@ export function registerCleanChannelName(host: Host, defaults: { enabled?: boole
     });
     const format: ChannelNameFormatter = (name, kind) => settings.cleanChannelNameEnabled ? cleanChannelName(name, kind) : name;
 
+    async function readLabels(ticket: object, ids: string[]) {
+        const { currentUserId: account, guildId: guild } = host.ui!.currentPlace!();
+        if (!isSnowflake(account) || !isSnowflake(guild)) return;
+        const keys: Record<string, string> = {};
+        for (const id of ids) keys[id] = logCacheKey(guild, id);
+        const rows = await host.stores!.sql<{ id: string; name: string; kind: number; }>(labelSql, account, JSON.stringify(keys), guild);
+        if (!active || !ids.some(id => pending.get(id) === ticket)) return;
+        const current = host.ui!.currentPlace!();
+        if (current.currentUserId !== account || current.guildId !== guild) return;
+        for (const { id, name, kind } of rows) {
+            if (pending.get(id) !== ticket) continue;
+            if (Number.isInteger(kind) && ![1, 3].includes(kind)
+                && typeof name === "string" && name.length <= 200 && !/[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u.test(name)) {
+                const label = format(name, kind);
+                if (labels.size >= 512) labels.delete(labels.keys().next().value!);
+                labels.set(id, label === name ? null : label);
+                if (label !== name) handle?.update(id);
+            }
+            pending.delete(id);
+        }
+    }
+
     async function lookup(ticket: object) {
         try {
             await host.sleep?.(16);
             if (batch !== ticket) return;
             batch = undefined;
-            const { currentUserId: account, guildId: guild } = host.ui!.currentPlace!();
-            if (!isSnowflake(account) || !isSnowflake(guild)) return;
-            const keys: Record<string, string> = {};
-            for (const [id, request] of pending) if (request === ticket) keys[id] = logCacheKey(guild, id);
-            const rows = await host.stores!.sql<{ id: string; name: string; kind: number; }>(labelSql, account, JSON.stringify(keys), guild);
-            const current = host.ui!.currentPlace!();
-            if (current.currentUserId !== account || current.guildId !== guild) return;
-            for (const { id, name, kind } of rows) {
-                if (pending.get(id) !== ticket || !Number.isInteger(kind) || [1, 3].includes(kind)
-                    || typeof name !== "string" || name.length > 200 || /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u.test(name)) continue;
-                const label = format(name, kind);
-                if (labels.size >= 512) labels.delete(labels.keys().next().value!);
-                labels.set(id, label === name ? null : label);
-                if (label !== name) handle?.update(id);
+            // Sunbird caches even a null render. Retry unresolved rows here
+            // instead of waiting for another render or clearing the whole list.
+            const unresolved = (id: string) => pending.get(id) === ticket;
+            let ids = [...pending.keys()].filter(unresolved);
+            for (const delay of [0, messageLogCacheRetryMs, 4 * messageLogCacheRetryMs]) {
+                if (!ids.some(unresolved)) return;
+                if (delay) await host.sleep?.(delay);
+                ids = ids.filter(unresolved);
+                if (!ids.length) return;
+                try { await readLabels(ticket, ids); } catch { /* Retry a transient cache or view failure. */ }
             }
         } catch { /* The original row remains usable during cache changes. */ }
         finally {
@@ -122,5 +140,5 @@ export function registerCleanChannelName(host: Host, defaults: { enabled?: boole
         });
     }
     refresh();
-    return { format, module: { title: "CleanChannelName", description: "Simplifie les noms dans les onglets, les favoris, la recherche vocale et la liste des salons sur les versions compatibles." } };
+    return { format, module: { title: "CleanChannelName", description: "Simplifie les noms dans les onglets, les favoris, la recherche vocale et la liste des salons sur les versions compatibles.", refresh } };
 }

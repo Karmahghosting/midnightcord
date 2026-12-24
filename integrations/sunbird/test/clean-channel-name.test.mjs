@@ -10,23 +10,24 @@ const owner = "100000000000000001";
 const guild = "200000000000000001";
 const channelId = "300000000000000001";
 
-function fixture(t) {
+function fixture(t, { sleep, beforeRead, place, persisted = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE channels(k TEXT PRIMARY KEY, v TEXT);");
     db.prepare("INSERT INTO meta VALUES('me',?)").run(JSON.stringify({ id: owner }));
-    const save = fields => db.prepare("INSERT OR REPLACE INTO channels VALUES(?,?)").run(logCacheKey(guild, channelId),
-        JSON.stringify({ id: channelId, guild_id: guild, type: 0, name: "🎨│ᴅᴇꜱꜱɪɴ", ...fields }));
+    const save = (fields, id = channelId) => db.prepare("INSERT OR REPLACE INTO channels VALUES(?,?)").run(logCacheKey(guild, id),
+        JSON.stringify({ id, guild_id: guild, type: 0, name: "🎨│ᴅᴇꜱꜱɪɴ", ...fields }));
     save({});
     const settings = { cleanChannelNameEnabled: false };
     const events = {};
     const updates = [];
     let active, stop, change, switched, reads = 0;
-    registerCleanChannelName({
+    const { module } = registerCleanChannelName({
+        sleep,
         settings: { define(schema) { change = schema.cleanChannelNameEnabled.onChange; return settings; } },
         ui: {
             supportsChannelLabel: true,
-            currentPlace: () => ({ currentUserId: owner, guildId: guild }),
+            currentPlace: place ?? (() => ({ currentUserId: owner, guildId: guild })),
             addChannelDecoration(options) {
                 assert.equal(options.side, "label");
                 active = options;
@@ -35,6 +36,7 @@ function fixture(t) {
         },
         stores: { async sql(query, ...args) {
             reads++;
+            beforeRead?.(reads, save, Object.keys(JSON.parse(args[1])));
             return db.prepare(query).all(Object.fromEntries(args.map((value, i) => ["?" + (i + 1), value])));
         } },
         gateway: { channelUpdate: "update", channelDelete: "delete" },
@@ -44,11 +46,100 @@ function fixture(t) {
     });
     assert.equal(active, undefined);
     settings.cleanChannelNameEnabled = true;
-    change();
+    if (persisted) module.refresh();
+    else change();
     return {
-        save, events, stop, switched, updates, reads: () => reads, label: () => active?.render({ channelId }),
+        save, events, stop, switched, updates, reads: () => reads, label: (id = channelId) => active?.render({ channelId: id }),
         disable() { settings.cleanChannelNameEnabled = false; change(); }
     };
+}
+
+test("startup refresh applies persisted settings after defaults were registered", async t => {
+    const f = fixture(t, { persisted: true });
+    assert.equal(f.label(), null);
+    await setImmediate();
+    assert.deepEqual(f.updates, [channelId]);
+    assert.equal(f.label(), "dessin");
+});
+
+test("an initially cached null label recovers without another render after a busy cache or missing row", async t => {
+    const f = fixture(t, {
+        beforeRead(attempt, save) {
+            if (attempt === 1) throw new Error("busy");
+            save({ hidden: attempt === 2 });
+        }
+    });
+    assert.equal(f.label(), null);
+    await setImmediate();
+    assert.equal(f.reads(), 3);
+    assert.deepEqual(f.updates, [channelId]);
+    assert.equal(f.label(), "dessin");
+});
+
+test("a partial batch retries only the channel still missing from the cache", async t => {
+    const second = "300000000000000002";
+    const batches = [];
+    const f = fixture(t, {
+        beforeRead(attempt, save, ids) {
+            batches.push(ids);
+            if (attempt === 2) save({ name: "🌊│mer" }, second);
+        }
+    });
+    assert.equal(f.label(), null);
+    assert.equal(f.label(second), null);
+    await setImmediate();
+    assert.deepEqual(batches, [[channelId, second], [second]]);
+    assert.deepEqual(f.updates, [channelId, second]);
+    assert.equal(f.label(second), "mer");
+});
+
+test("a missing foreground or a guild change during lookup never publishes stale results", async t => {
+    let view = 0;
+    const f = fixture(t, {
+        place() {
+            view++;
+            if (view === 1) return {};
+            return { currentUserId: owner, guildId: view === 3 ? owner : guild };
+        },
+        beforeRead(attempt, save) { if (attempt === 2) save({ name: "🎨│salon" }); }
+    });
+    assert.equal(f.label(), null);
+    await setImmediate();
+    assert.equal(f.reads(), 2);
+    assert.deepEqual(f.updates, [channelId]);
+    assert.equal(f.label(), "salon");
+});
+
+test("persistent cache failures stop after two retries and leave the original label intact", async t => {
+    const delays = [];
+    const f = fixture(t, {
+        sleep: async ms => { delays.push(ms); },
+        beforeRead() { throw new Error("busy"); }
+    });
+    assert.equal(f.label(), null);
+    await setImmediate();
+    assert.equal(f.reads(), 3);
+    assert.deepEqual(delays, [16, 125, 500]);
+    assert.deepEqual(f.updates, []);
+});
+
+for (const cancel of ["disable", "stop", "switched", "delete"]) {
+    test(`a queued retry is cancelled on ${cancel}`, async t => {
+        const timer = Promise.withResolvers();
+        const f = fixture(t, {
+            sleep: ms => ms === 16 ? Promise.resolve() : timer.promise,
+            beforeRead(attempt) { if (attempt === 1) throw new Error("busy"); }
+        });
+        assert.equal(f.label(), null);
+        await setImmediate();
+        assert.equal(f.reads(), 1);
+        if (cancel === "delete") f.events.delete({ id: channelId });
+        else f[cancel]();
+        timer.resolve();
+        await setImmediate();
+        assert.equal(f.reads(), 1);
+        assert.deepEqual(f.updates, cancel === "delete" ? [undefined] : []);
+    });
 }
 
 test("the native channel list renders a cached label, refreshes renamed rows and restores Discord on disable", async t => {
