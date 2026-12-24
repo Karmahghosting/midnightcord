@@ -16,10 +16,10 @@ const activity = { name: "Jeu", buttons: ["Site", "Suivre"], metadata: { button_
 const event = { user: { id: user }, guild_id: guild, status: "online", activities: [activity] };
 const friends = [{ owner: 1, id: null }, { owner: 0, id: user }];
 
-function fixture({ enabled = true, without, read = async () => friends, copy = () => {} } = {}) {
+function fixture({ enabled = true, without, read = async () => friends, copy = () => {}, metadata, allowed } = {}) {
     const place = { currentUserId: account, channelId: channel, guildId: guild };
     const state = { now: 1_800_000_000_000, account, removed: false };
-    const hooks = {}, pages = [], copies = [], notices = [], reads = [];
+    const hooks = {}, pages = [], copies = [], notices = [], reads = [], requests = [];
     let schema, action, unload, switchAccount;
     const host = {
         gateway: { ready: "ready", readySupplemental: "supplemental", guildMembersChunk: "chunk", presenceUpdate: "presence" },
@@ -29,7 +29,11 @@ function fixture({ enabled = true, without, read = async () => friends, copy = (
             state.copyStatusUrlsEnabled = options.copyStatusUrlsEnabled.default;
             return state;
         } },
-        discord: { foregroundUser: () => state.account },
+        discord: {
+            foregroundUser: () => state.account,
+            canReadForForeground: allowed,
+            getForForeground: metadata && ((...args) => { requests.push(args); return metadata(); })
+        },
         stores: { sql(query, ...args) { reads.push(args); return read(); } },
         ui: {
             currentPlace: () => ({ ...place }),
@@ -49,7 +53,7 @@ function fixture({ enabled = true, without, read = async () => friends, copy = (
     if (without) delete host.ui[without];
     const module = registerCopyStatusUrls(host, { enabled }, () => state.now);
     return {
-        module, action, state, place, pages, copies, notices, reads, hooks,
+        module, action, state, place, pages, copies, notices, reads, hooks, requests,
         preview: () => pages.at(-1).sections.filter(section => section.type === "code"),
         press: (index = 0) => pages.at(-1).sections.filter(section => section.type === "buttons")[index].buttons[0].onPress(),
         toggle(value) { state.copyStatusUrlsEnabled = value; schema.copyStatusUrlsEnabled.onChange(); },
@@ -209,4 +213,149 @@ test("CopyStatusUrls enforces individual activity expiry, page closure and error
     f.pages[0].onClose();
     f.press(2);
     assert.equal(f.notices.length, 1);
+});
+
+const app = "823456789012345678";
+const session = "c50b74b4d7f44d30b4e17c26db88a61a";
+const pending = {
+    name: "Jeu", type: 0, id: "session:activity", created_at: 1_800_000_000_000,
+    session_id: session, application_id: app, buttons: ["Site", "Suivre"]
+};
+const metadata = async () => ({ status: 200, ok: true, text: () => JSON.stringify({ button_urls: [first, second] }) });
+
+test("missing button URLs require a specific click, use the exact activity scope and are previewed before copying", async () => {
+    const f = fixture({ metadata });
+    f.presence({ activities: [pending] });
+    f.open();
+    assert.deepEqual(f.requests, []);
+    assert.deepEqual(f.preview().map(row => row.title), ["Jeu · Site", "Jeu · Suivre"]);
+    assert.ok(f.preview().every(row => !row.text.includes(session)));
+    const old = f.pages[0];
+    f.press(1);
+    f.press(0);
+    await setImmediate();
+    assert.deepEqual(f.requests, [[account, "/users/" + user + "/sessions/" + session + "/activities/" + app + "/metadata"]]);
+    assert.equal(old.closed, true);
+    assert.equal(f.preview()[1].text, second);
+    assert.notEqual(f.preview()[0].text, first);
+    assert.deepEqual(f.copies, []);
+    old.sections[1].buttons[0].onPress();
+    assert.equal(f.requests.length, 1);
+    f.press(1);
+    assert.deepEqual(f.copies, [second]);
+    f.open();
+    assert.notEqual(f.preview()[1].text, second);
+    assert.equal(f.requests.length, 1);
+});
+
+test("inline object buttons, partial metadata and listening activities preserve their original indices", async () => {
+    const f = fixture({ metadata });
+    f.presence({ activities: [{
+        ...pending, buttons: [{ label: "Voir", url: first }, "Suivre"], metadata: { button_urls: [null, second] }
+    }] });
+    f.open();
+    f.press(0);
+    f.press(1);
+    assert.deepEqual(f.copies, [first, second]);
+    assert.deepEqual(f.requests, []);
+    f.presence({ activities: [{
+        ...pending, type: 2, application_id: null, timestamps: { end: String(f.state.now + 50) },
+        metadata: { button_urls: [first] }
+    }] });
+    f.open();
+    f.press(1);
+    await setImmediate();
+    assert.deepEqual(f.requests, [[account, "/users/" + user + "/sessions/" + session + "/activities/0/metadata"]]);
+    assert.deepEqual(f.preview().map(row => row.text), [first, second]);
+    f.state.now += 50;
+    f.press(1);
+    assert.deepEqual(f.copies, [first, second]);
+});
+
+test("invalid session or application identities, absent capabilities and rejected routes never send a read", async () => {
+    for (const patch of [
+        { session_id: undefined }, { session_id: ".." }, { session_id: "a/foo" },
+        { session_id: "a%2fb" }, { session_id: "a\n" }, { session_id: "a".repeat(129) },
+        { application_id: "0" }, { application_id: 123 }, { application_id: app + "?query" },
+        { type: 4 }, { type: "0" }, { created_at: "invalid" }, { buttons: [null, ""] },
+        { timestamps: { end: "12345" } }, { timestamps: { end: true } }
+    ]) {
+        const f = fixture({ metadata });
+        f.presence({ activities: [{ ...pending, ...patch }] });
+        assert.equal(f.action.visible(menu), false, JSON.stringify(patch));
+        assert.deepEqual(f.requests, []);
+    }
+    const legacy = fixture();
+    legacy.presence({ activities: [pending] });
+    assert.equal(legacy.action.visible(menu), false);
+    const f = fixture({ metadata, allowed: () => false });
+    f.presence({ activities: [pending] });
+    f.open();
+    f.press();
+    await setImmediate();
+    assert.deepEqual(f.requests, []);
+    assert.equal(f.notices.length, 1);
+});
+
+test("metadata returned after account, activity, page or navigation changes is discarded without reading its body", async () => {
+    for (const change of [
+        f => f.switchTo(otherAccount), f => { f.place.channelId = otherChannel; },
+        f => f.presence({ activities: [{ ...pending, session_id: "different" }] }),
+        f => f.presence({ activities: [{ ...pending, created_at: pending.created_at + 1 }] }),
+        f => f.presence({ activities: [{ ...pending, id: "changed" }] }),
+        f => f.presence({ status: "offline" }), f => f.pages[0].onClose(), f => f.open(),
+        f => { f.state.now += 15 * 60_000; }, f => f.toggle(false), f => f.ready(), f => f.unload()
+    ]) {
+        let finish;
+        const f = fixture({ metadata: () => new Promise(resolve => { finish = resolve; }) });
+        f.presence({ activities: [pending] });
+        f.open();
+        f.press();
+        assert.equal(f.requests.length, 1);
+        change(f);
+        const count = f.pages.length;
+        let parsed = false;
+        finish({ status: 200, ok: true, text() { parsed = true; return JSON.stringify({ button_urls: [first] }); } });
+        await setImmediate();
+        assert.equal(parsed, false);
+        assert.equal(f.pages.length, count);
+        assert.deepEqual(f.copies, []);
+        assert.deepEqual(f.notices, []);
+    }
+});
+
+test("guild-less lookups recheck friendship before sending and before exposing the returned URL", async () => {
+    for (const allowedReads of [1, 2]) {
+        let count = 0;
+        const f = fixture({ metadata, read: async () => ++count <= allowedReads ? friends : [] });
+        f.presence({ guild_id: null, activities: [pending] });
+        f.open();
+        await setImmediate();
+        f.press();
+        await setImmediate();
+        assert.equal(f.requests.length, allowedReads - 1);
+        assert.equal(f.pages.length, 1);
+        assert.equal(f.pages[0].closed, true);
+        assert.deepEqual(f.copies, []);
+    }
+});
+
+test("empty, malformed, oversized or unsafe metadata never bypasses the selected index or the URL preview", async () => {
+    for (const response of [
+        { status: 204, ok: true }, { status: 403, ok: false }, { status: 429, ok: false },
+        ...["bad", "null", " ".repeat(16_385), ...[[first], [first, "javascript:alert(1)"],
+            [first, "https://example.test/a\nb"], [first, second, first], [first, { url: second }]]
+            .map(button_urls => JSON.stringify({ button_urls }))]
+            .map(body => ({ status: 200, ok: true, text: () => body }))
+    ]) {
+        const f = fixture({ metadata: async () => response });
+        f.presence({ activities: [pending] });
+        f.open();
+        f.press(1);
+        await setImmediate();
+        assert.equal(f.requests.length, 1);
+        assert.equal(f.notices.length, 1);
+        assert.equal(f.pages.length, 1);
+        assert.deepEqual(f.copies, []);
+    }
 });

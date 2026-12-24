@@ -11,11 +11,13 @@ import { readCachedFriends, type FriendshipDateStore } from "./friendship-date.m
 type Menu = { target: string; id: string; userId?: string; currentUserId: string | null; };
 type Place = { currentUserId: string; guildId: string | null; channelId: string | null; };
 type Activity = {
-    name?: string; buttons?: string[]; metadata?: { button_urls?: string[]; }; timestamps?: { end?: number; };
+    name?: string; type?: number; id?: string; created_at?: number; session_id?: string; application_id?: string;
+    buttons?: (string | { label?: string; url?: string; })[]; metadata?: { button_urls?: string[]; }; timestamps?: { end?: number | string; };
     url?: string; details_url?: string; state_url?: string; assets?: { large_url?: string; small_url?: string; };
 };
 type Presence = { user?: { id?: string; }; guild_id?: string | null; status?: string; activities?: Activity[]; };
-type Link = { title: string; url: string; end: number; };
+type Lookup = { path: string; index: number; activityId?: string; created?: number; };
+type Link = { title: string; end: number; } & ({ url: string; lookup?: never; } | { url?: never; lookup: Lookup; });
 type Snapshot = { account: string; guild: string | null; user: string; seen: number; links: Link[]; };
 type Selection = { place: Place; snapshot: Snapshot; };
 type View = { selection: Selection; page?: { revoke(): void; }; };
@@ -28,7 +30,11 @@ interface Host {
     }): { readonly copyStatusUrlsEnabled: boolean; }; };
     gateway?: { presenceUpdate?: unknown; ready?: unknown; };
     hook?(signal: unknown, handler: { after(payload: Presence, ok: boolean): void; }): void;
-    discord?: { foregroundUser?(): string | null; };
+    discord?: {
+        foregroundUser?(): string | null;
+        getForForeground?(account: string, path: string): Promise<{ ok: boolean; status: number; text(): string; }>;
+        canReadForForeground?(path: string): boolean;
+    };
     stores?: FriendshipDateStore;
     ui?: {
         currentPlace?(): { currentUserId?: string | null; guildId?: string | null; channelId?: string | null; };
@@ -63,12 +69,33 @@ function webLink(value: unknown): value is string {
     return host.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
 }
 
-function linksFrom(event: Presence, time: number) {
+// A user's activity metadata is addressed by session and application, never by
+// the button URL. Only use IDs from the observed presence and a fixed route.
+function metadataPath(user: string, activity: Activity) {
+    const session = activity.session_id;
+    if (!isSnowflake(user) || typeof session !== "string" || !/^[a-zA-Z0-9_-]{1,128}(?![\s\S])/.test(session)
+        || ![0, 1, 2, 3, 5].includes(activity.type ?? -1)
+        || (activity.id != null && (typeof activity.id !== "string" || activity.id.length > 128))
+        || (activity.created_at != null && !Number.isSafeInteger(activity.created_at))) return;
+    const app = activity.application_id;
+    if (!isSnowflake(app) && !(activity.type === 2 && (app == null || app === "0"))) return;
+    return "/users/" + user + "/sessions/" + session + "/activities/" + (app ?? "0") + "/metadata";
+}
+
+function buttonUrl(text: string, index: number) {
+    if (typeof text !== "string" || text.length > 16_384) return;
+    const urls = JSON.parse(text)?.button_urls;
+    if (Array.isArray(urls) && urls.length <= 2 && webLink(urls[index])) return urls[index] as string;
+}
+
+function linksFrom(event: Presence, user: string, time: number, canResolve: boolean) {
     const links: Link[] = [];
     if (!["online", "idle", "dnd", "streaming"].includes(event.status ?? "") || !Array.isArray(event.activities)) return links;
     for (const activity of event.activities.slice(0, 16)) {
         if (!activity || typeof activity !== "object") continue;
-        const end = activity.timestamps?.end ?? Number.MAX_SAFE_INTEGER;
+        const stamp = activity.timestamps?.end ?? Number.MAX_SAFE_INTEGER;
+        const end = typeof stamp === "number" ? stamp
+            : typeof stamp === "string" && /^[1-9]\d{0,15}(?![\s\S])/.test(stamp) ? Number(stamp) : NaN;
         if (!Number.isSafeInteger(end) || end <= time) continue;
         const name = caption(activity.name, "Activité");
         function add(label: string, url?: string) {
@@ -77,9 +104,19 @@ function linksFrom(event: Presence, time: number) {
         }
         // Keep Discord's button index even when a sibling URL is missing.
         const urls = activity.metadata?.button_urls;
-        if (Array.isArray(urls) && Array.isArray(activity.buttons)) {
-            for (const [index, button] of activity.buttons.slice(0, 2).entries())
-                add(caption(button, "Bouton " + (index + 1)), urls[index]);
+        if (Array.isArray(activity.buttons)) {
+            const path = canResolve && metadataPath(user, activity);
+            for (const [index, button] of activity.buttons.slice(0, 2).entries()) {
+                const label = typeof button === "string" ? button : button?.label;
+                const text = caption(label, "Bouton " + (index + 1));
+                const url = (Array.isArray(urls) ? urls[index] : undefined)
+                    ?? (typeof button === "object" ? button?.url : undefined);
+                if (url != null) add(text, url);
+                else if (path && links.length < maxLinks && caption(label, "")) {
+                    links.push({ title: name + " · " + text, end,
+                        lookup: { path, index, activityId: activity.id, created: activity.created_at } });
+                }
+            }
         }
         add("Activité", activity.url);
         add("Détails", activity.details_url);
@@ -99,6 +136,7 @@ export function registerCopyStatusUrls(host: Host, defaults: { enabled?: boolean
         || typeof ui.addMenuAction !== "function" || typeof ui.openRevocablePage !== "function") return;
     const place = ui.currentPlace.bind(ui);
     const account = host.discord.foregroundUser.bind(host.discord);
+    const read = typeof host.discord.getForForeground === "function" ? host.discord.getForForeground.bind(host.discord) : undefined;
     const open = ui.openRevocablePage.bind(ui);
     const copy = ui.copy.bind(ui);
     let active = true;
@@ -151,28 +189,62 @@ export function registerCopyStatusUrls(host: Host, defaults: { enabled?: boolean
         if (current(selection, place)) return selection;
     }
 
-    async function show(selection: Selection) {
+    async function show(selection: Selection, links = selection.snapshot.links) {
         close();
         const next: View = view = { selection };
         const { snapshot } = selection;
         const valid = () => view === next && current(selection);
+        const needsFriend = !snapshot.guild && snapshot.user !== snapshot.account;
+        const friend = async () => stores && (await readCachedFriends(stores, snapshot.account, [snapshot.user])).has(snapshot.user);
+        let reading = false;
+        async function resolve(link: Link, lookup: Lookup) {
+            const live = () => valid() && link.end > now();
+            if (!read || reading || !live()) return;
+            reading = true;
+            try {
+                if (needsFriend && !(await friend())) {
+                    if (live()) { close(); notice("Ce lien d’activité n’est pas disponible pour ce compte."); }
+                    return;
+                }
+                if (!live()) return;
+                if (host.discord?.canReadForForeground?.(lookup.path) === false) {
+                    notice("Lecture des liens de boutons indisponible sur ce client.");
+                    return;
+                }
+                const response = await read(snapshot.account, lookup.path);
+                if (!live()) return;
+                const url = response?.ok === true && response.status === 200 && buttonUrl(response.text(), lookup.index);
+                if (!url) { notice("Aucun lien disponible pour ce bouton."); return; }
+                // Reopen the preview with only the requested button resolved.
+                // Its URL is never written to the presence cache or clipboard here.
+                await show(selection, links.map(item => item === link ? { title: item.title, end: item.end, url } : item));
+            } catch {
+                if (live()) notice("Impossible de récupérer le lien de ce bouton.");
+            } finally { reading = false; }
+        }
         try {
             // Guild-less presence events belong to friends. Confirm the selected
             // account's relationship on demand before revealing any cached URL.
-            if (!snapshot.guild && snapshot.user !== snapshot.account) {
-                if (!stores || !(await readCachedFriends(stores, snapshot.account, [snapshot.user])).has(snapshot.user)) {
-                    if (valid()) { close(); notice("Ce lien d’activité n’est pas disponible pour ce compte."); }
-                    return;
-                }
+            if (needsFriend && !(await friend())) {
+                if (valid()) { close(); notice("Ce lien d’activité n’est pas disponible pour ce compte."); }
+                return;
             }
             if (!valid()) return;
             const sections: Section[] = [];
-            for (const link of snapshot.links) {
+            for (const link of links) {
                 if (link.end <= now()) continue;
-                sections.push({ type: "code", title: link.title, text: link.url }, {
+                const lookup = link.lookup;
+                if (lookup) {
+                    sections.push({ type: "code", title: link.title, text: "Lien à demander à Discord" }, {
+                        type: "buttons", buttons: [{ label: "Afficher le lien", onPress() { void resolve(link, lookup); } }]
+                    });
+                    continue;
+                }
+                const url = link.url;
+                sections.push({ type: "code", title: link.title, text: url }, {
                     type: "buttons", buttons: [{ label: "Copier le lien", onPress() {
                         if (!valid() || link.end <= now()) return;
-                        try { copy(link.url); notice("Lien d’activité copié."); }
+                        try { copy(url); notice("Lien d’activité copié."); }
                         catch { notice("Impossible de copier le lien."); }
                     } }]
                 });
@@ -198,7 +270,7 @@ export function registerCopyStatusUrls(host: Host, defaults: { enabled?: boolean
             const guild = event?.guild_id ?? null;
             if (!isSnowflake(user) || (guild !== null && (!isSnowflake(guild) || guild !== scope.guild))
                 || (!guild && user !== scope.id && typeof stores?.sql !== "function")) continue;
-            const links = linksFrom(event, seen);
+            const links = linksFrom(event, user, seen, !!read);
             if (!links.length) {
                 if (cache.get(user)?.guild === guild) forget(user);
                 continue;
@@ -206,8 +278,12 @@ export function registerCopyStatusUrls(host: Host, defaults: { enabled?: boolean
             const previous = cache.get(user);
             if (previous?.account === scope.id && previous.guild === guild && seen >= previous.seen
                 && seen - previous.seen < maxAge && links.length === previous.links.length
-                && links.every(({ title, url, end }, i) => previous.links[i].title === title
-                    && previous.links[i].url === url && previous.links[i].end === end)) {
+                && links.every(({ title, url, end, lookup }, i) => {
+                    const old = previous.links[i];
+                    return old.title === title && old.url === url && old.end === end
+                        && old.lookup?.path === lookup?.path && old.lookup?.index === lookup?.index
+                        && old.lookup?.activityId === lookup?.activityId && old.lookup?.created === lookup?.created;
+                })) {
                 previous.seen = seen;
                 continue;
             }

@@ -571,7 +571,7 @@ Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les
 
 **ShowSongName** affiche le titre Spotify à côté du nom des membres et dans leur profil dès que Discord envoie une présence. La ligne native avec l’artiste reste intacte. Les titres expirent localement et sont effacés au changement de compte.
 
-**CopyStatusUrls** propose les liens d’activité dans le menu d’un utilisateur. Vérifie le lien dans le panneau avant de le copier. Seules les adresses que Discord a communiquées dans une présence initiale ou récente sont disponibles. Les liens privés des boutons qui nécessitent une requête supplémentaire ne sont pas récupérés.
+**CopyStatusUrls** propose les liens d’activité dans le menu d’un utilisateur. Si le lien d’un bouton manque dans la présence, **Afficher le lien** demande les métadonnées à Discord pour le compte actif sur les versions compatibles. Vérifie l’adresse dans le panneau avant de la copier. Le module ne met pas en cache les liens demandés.
 
 **BetterBanReasons** enregistre jusqu’à 32 motifs sur l’appareil pour chaque compte. Dans les réglages, ajoute, modifie ou retire un motif. Le menu d’un membre en serveur permet de le copier pour le coller dans le formulaire Discord. Les motifs restent hors du Cloud et sont conservés sans chiffrement supplémentaire. Le module n’effectue aucune action de modération.
 

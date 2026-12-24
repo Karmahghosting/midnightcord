@@ -5,12 +5,12 @@ Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midn
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Midnightcord | 69 | 12 | 57 | 138 |
-| Hérités | 101 | 50 | 127 | 278 |
-| Total | 170 | 62 | 184 | 416 |
+| Hérités | 101 | 49 | 128 | 278 |
+| Total | 170 | 61 | 185 | 416 |
 
 La jauge de [midnightcord.fr](https://midnightcord.fr/) mesure la part des plugins dont au moins une fonction a été portée. Elle additionne les colonnes « Partiels identifiés » et « À vérifier » et divise le résultat par le total. Pour chaque nouveau portage, déplacer le plugin dans sa ligne d’origine et actualiser la ligne Total au même commit. Le site relit ce tableau automatiquement.
 
-Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 39 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 184 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
+Le relevé initial comptait 209 noms sans intégration repérée. Depuis, 39 ont reçu une première intégration. Les tests utilisent des comptes fictifs. Les 185 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Plusieurs plugins partagent le même composant dans la suite de bureau.
 
 Le paquet [`6cfa6391`](https://github.com/Karmahghosting/midnightcord/commit/6cfa6391270ecad36af3d3023c07d3eed67bad42) contient 81 composants WASM. Chacun a réussi un cycle d’activation, de désactivation et de réactivation dans le simulateur Windows de Sunbird. Plusieurs plugins utilisent le même composant. Le nombre de composants ne sert donc pas au calcul de la jauge.
 
@@ -27,6 +27,7 @@ Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnem
 - **[FriendInvites](friend-invites.mts)** — Consultation des liens privés, de leurs échéances et utilisations. Les boutons de création et de révocation demandent confirmation et utilisent les opérations natives disponibles. Activation indépendante de FriendCodes.
 - **[GifTeams](gif-teams.mts)** — Sur les teams avec import autorisé, chaque page reçue compare les favoris du compte actif. Une confirmation d’écriture ne suffit pas pour afficher une étoile. Le sélecteur natif et la persistance après redémarrage restent à vérifier dans Discord.
 - **[WhosWatching](whos-watching.mts)** — Survol et compteur dans l’en-tête du salon. La liste de spectateurs s’actualise par pages de huit et donne accès aux profils avec les avatars du compte. Le rendu pendant un partage reste à vérifier.
+- **[CopyStatusUrls](copy-status-urls.mts)** — Le menu utilisateur présente les liens d’activité avant copie et peut demander à Discord les liens absents sur action explicite. L’accès dépend de la présence et des métadonnées communiquées pour le compte actif.
 
 ## Dernières intégrations
 
@@ -61,7 +62,6 @@ Les essais isolés couvrent les fonctions indiquées. Le rendu et le fonctionnem
 | HideMedia | [`eba0bc0`](https://github.com/Karmahghosting/midnightcord/commit/eba0bc03a358a582fdcb0bf071ec7ab17c02246c) | Masque aussi les galeries, fichiers et miniatures des composants V2 en préservant les boutons et le texte. Les messages en cache doivent être rechargés. |
 | ShowSongName | [`5d4c5f6`](https://github.com/Karmahghosting/midnightcord/commit/5d4c5f65eb842dec0a88b3adf43e2814c06b7906) | Les titres déjà reçus à la connexion et les données de présence des membres alimentent l’affichage. Le texte de l’artiste reste visible. |
 | HideMessages | [`86de243`](https://github.com/Karmahghosting/midnightcord/commit/86de24366a7cfed30907bf4b567ada89217e336c) | Masquage temporaire du contenu des MP d’un correspondant dans la conversation choisie au prochain chargement. La ligne de la liste et le survol ne changent pas. |
-| CopyStatusUrls | [`5e37441`](https://github.com/Karmahghosting/midnightcord/commit/5e3744112e70fda3159a2f227f8dd91ccdd952c7) | Les liens d’activité déjà reçus à la connexion deviennent accessibles pour les amis et les membres vérifiés. Aucune récupération des boutons privés. |
 | IrcColors | [`4708b5e`](https://github.com/Karmahghosting/midnightcord/commit/4708b5e6f9ad3ce5ca6bfd154c8169a005743b99) | Les pastilles des membres peuvent respecter les couleurs des rôles. La teinte appliquée au message touche aussi le corps du texte. |
 | SilenceUsers | [`d8566f2`](https://github.com/Karmahghosting/midnightcord/commit/d8566f2d0e78fa4aa61087c10a432aea2ac70e75) | Les modifications sans auteur sont reconnues pour les messages récemment filtrés. Silence local si les indicateurs sont disponibles. Les notifications indépendantes restent hors de portée. |
 | ContentWarning | [`65d587c`](https://github.com/Karmahghosting/midnightcord/commit/65d587c9384ab9d4e25063ed1da7abe153159dc9) | Les fichiers joints reçoivent aussi un spoiler local si le texte correspond. Les aperçus enrichis et le survol restent à traiter. |
@@ -303,7 +303,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 
 ## Autres portages partiels
 
-Les quatre tableaux précédents détaillent 34 portages partiels. Les 28 autres figurent ci-dessous.
+Les quatre tableaux précédents détaillent 33 portages partiels. Les 28 autres figurent ci-dessous.
 
 - **BetterFolders** ([`70aa7011`](https://github.com/Karmahghosting/midnightcord/commit/70aa7011094c877c4835a16fc65dbfd8430b6014)) — Animation locale facultative de la colonne. Le placement des icônes de dossier reste à porter.
 - **BetterRoleContext** ([`14fed49`](https://github.com/Karmahghosting/midnightcord/commit/14fed49ab73e521c3a4ae5e7df2bf4166e8a20be)) — Accès depuis le serveur, le menu d’un membre, les réglages et Backpack. Filtrage des rôles et copie des identifiants même sans couleur. L’édition et le clic sur les pastilles de rôle restent dépendants du SDK.
