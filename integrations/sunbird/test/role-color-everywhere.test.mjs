@@ -46,7 +46,8 @@ function fixture(t, { enabled = true, colorChatMessages = true, messageSaturatio
     setMessage();
     setMember();
 
-    let hooks, onSwitch, onUnload, renderer;
+    let hooks, onSwitch, onUnload, renderer, memberRenderer, timer;
+    const redraws = [];
     let place = { currentUserId: account, channelId, guildId };
     let removals = 0;
     let updates = 0;
@@ -54,6 +55,7 @@ function fixture(t, { enabled = true, colorChatMessages = true, messageSaturatio
     const queries = [];
     let plan;
     const module = registerRoleColorEverywhere({
+        sleep() { timer = Promise.withResolvers(); return timer.promise; },
         settings: { define(schema) {
             hooks = schema;
             for (const [key, spec] of Object.entries(schema)) settings[key] = spec.default;
@@ -69,6 +71,10 @@ function fixture(t, { enabled = true, colorChatMessages = true, messageSaturatio
         } },
         ui: {
             currentPlace: () => ({ ...place }),
+            addMemberDecoration(spec) {
+                memberRenderer = spec.render;
+                return Object.assign(() => { memberRenderer = undefined; }, { update(id) { redraws.push(id); } });
+            },
             addMessageAccessory(spec) {
                 assert.equal(spec.placement, "content");
                 renderer = spec.render;
@@ -84,6 +90,8 @@ function fixture(t, { enabled = true, colorChatMessages = true, messageSaturatio
 
     return {
         queries, hooks, setOwner, setGuild, setChannel, setMessage, setMember,
+        member(id = authorId) { return memberRenderer?.({ userId: id }); },
+        tick() { timer.resolve(); }, redraws,
         render(context) { return renderer?.({ ...nativeContext, ...context }); },
         setPlace(value) { place = value; },
         change(key, value) { settings[key] = value; hooks[key].onChange(); },
@@ -92,6 +100,38 @@ function fixture(t, { enabled = true, colorChatMessages = true, messageSaturatio
         get updates() { return updates; }, get removals() { return removals; }, get plan() { return plan; }
     };
 }
+
+test("resolves only visible list members and drops the server tint outside its scope", async t => {
+    const env = fixture(t);
+    assert.equal(env.member(), undefined);
+    env.change("roleColorEverywhereMembers", true);
+    assert.equal(env.member(), null);
+    assert.equal(env.member(), null);
+    await setImmediate();
+    assert.equal(env.queries.length, 1);
+    assert.deepEqual(env.redraws, [authorId]);
+    assert.deepEqual(env.member(), { text: "●", color: 0xff123456 });
+    env.setPlace({ currentUserId: account, channelId, guildId: null });
+    assert.equal(env.member(), null);
+    env.tick();
+    await setImmediate();
+    assert.equal(env.redraws.length, 2);
+    env.change("roleColorEverywhereEnabled", false);
+    assert.equal(env.member(), undefined);
+});
+
+test("does not paint a stale role when changing accounts during a list lookup", async t => {
+    const wait = Promise.withResolvers();
+    const env = fixture(t, { hold: () => wait.promise });
+    env.change("roleColorEverywhereMembers", true);
+    env.member();
+    await setImmediate();
+    env.switchTo(null);
+    wait.resolve();
+    await setImmediate();
+    assert.deepEqual(env.redraws, []);
+    assert.equal(env.member(), null);
+});
 
 test("uses the top colored role assigned to the exact message author", async t => {
     const env = fixture(t);

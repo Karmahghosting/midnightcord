@@ -15,18 +15,21 @@ type Context = {
     message?: { id?: unknown; channel_id?: unknown; guild_id?: unknown; author?: { id?: unknown; }; state?: unknown; };
 };
 type Tint = { textColor: number; };
-type Remover = (() => void) & { update?(): void; };
+type Remover = (() => void) & { update?(userId?: string): void; };
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Select = { type: "select"; title: string; options: { value: string; label: string; }[]; default: string; onChange(): void; };
 
 interface Host {
-    settings: { define(schema: { roleColorEverywhereEnabled: Switch; roleColorEverywhereIntensity: Select; }): {
+    settings: { define(schema: { roleColorEverywhereEnabled: Switch; roleColorEverywhereIntensity: Select; roleColorEverywhereMembers?: Switch; }): {
         readonly roleColorEverywhereEnabled: boolean;
         readonly roleColorEverywhereIntensity: string;
+        readonly roleColorEverywhereMembers?: boolean;
     }; };
+    sleep?(ms: number): Promise<void>;
     stores?: MessageLogStores;
     ui: {
         currentPlace?(): { channelId?: string | null; guildId?: string | null; currentUserId?: string | null; };
+        addMemberDecoration?(options: { render(ctx: { userId: string }): { text: string; color: number } | null; }): Remover;
         addMessageAccessory?(options: {
             placement: "content";
             render(context: Context): Promise<Tint | undefined> | undefined;
@@ -43,7 +46,7 @@ const maxRoles = 512;
 const maxPendingReads = 128;
 const guildDocument = `CASE WHEN LENGTH(CAST(v AS BLOB)) <= 1048576 AND JSON_VALID(CAST(v AS TEXT)) THEN CAST(v AS TEXT) END`;
 
-const foregroundRoleColorSql = verifiedReplyChannel + `,
+const messageAuthor = verifiedReplyChannel + `,
 message_doc AS MATERIALIZED (
     SELECT ${logCacheDocument} AS doc FROM messages WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
 ), author AS (
@@ -62,7 +65,8 @@ message_doc AS MATERIALIZED (
         AND JSON_TYPE(doc, '$.author.id') = 'text' AND LENGTH(CAST(id AS BLOB)) BETWEEN 17 AND 20
         AND id NOT GLOB '*[^0-9]*' AND INSTR(CAST(id AS BLOB), X'00') = 0 AND SUBSTR(id, 1, 1) <> '0'
         AND (LENGTH(id) < 20 OR id <= '18446744073709551615') AND (?7 = '' OR id = ?7)
-), member_doc AS MATERIALIZED (
+)`;
+const assignedColor = `, member_doc AS MATERIALIZED (
     SELECT ${logCacheDocument} AS doc, author.id AS id FROM author
     JOIN members ON members.k = SUBSTR('00000000000000000000' || ?4, -20) || ':' || SUBSTR('00000000000000000000' || author.id, -20)
 ), assignment AS (
@@ -109,6 +113,8 @@ message_doc AS MATERIALIZED (
 SELECT color FROM selected WHERE color BETWEEN 1 AND 16777215
     AND (SELECT COUNT(*) FROM selected AS copies WHERE copies.id = selected.id) = 1
 ORDER BY pos DESC, LENGTH(id), id LIMIT 1;`;
+const foregroundRoleColorSql = messageAuthor + assignedColor;
+const memberRoleColorSql = verifiedReplyChannel + `, author AS (SELECT ?5 AS id FROM scope)` + assignedColor;
 
 function intensity(raw: number | string | undefined) {
     return intensities.some(option => option.value === String(raw)) ? String(raw) : defaultIntensity;
@@ -126,17 +132,26 @@ export function registerRoleColorEverywhere(host: Host, defaults: { enabled?: bo
     let expectedAccount: string | null | undefined;
     let generation = 0;
     let accessory: Remover | undefined;
+    let members: Remover | undefined;
+    const showMembers = typeof ui.addMemberDecoration === "function" && typeof host.sleep === "function";
+    let listScope: MessageLogScope | undefined;
+    const colors = new Map<string, number>();
+    const queue = new Set<string>();
+    let reading = false;
     const pending = new Map<string, Promise<Tint | undefined>>();
 
     const settings = host.settings.define({
         roleColorEverywhereEnabled: { type: "switch", title, default: defaults.enabled === true && defaults.colorChatMessages === true, onChange: refresh },
+        ...(showMembers && { roleColorEverywhereMembers: {
+            type: "switch", title: "Afficher la couleur du rôle dans la liste des membres", default: false, onChange: refresh
+        } }),
         roleColorEverywhereIntensity: {
             type: "select", title: "Intensité de la couleur du rôle", options: intensities,
             default: intensity(defaults.messageSaturation), onChange: refresh
         }
     });
 
-    function foreground(context: Context): MessageLogScope | undefined {
+    function foreground(context: Partial<Context> = {}): MessageLogScope | undefined {
         try {
             const { channelId, guildId, currentUserId } = place();
             if (!isSnowflake(currentUserId) || !isSnowflake(guildId) || !isSnowflake(channelId)
@@ -178,8 +193,69 @@ export function registerRoleColorEverywhere(host: Host, defaults: { enabled?: bo
         return read;
     }
 
+    function resetList() {
+        colors.clear();
+        queue.clear();
+        listScope = foreground();
+    }
+
+    // Member rows render synchronously. Read only requested members, one indexed lookup at a time.
+    async function readMembers() {
+        if (reading) return;
+        reading = true;
+        try {
+            while (queue.size && listScope && members) {
+                const scope = listScope;
+                const args = logScopeArgs(scope);
+                const id = queue.values().next().value;
+                if (!args || !id || !sameLogScope(scope, foreground())) return;
+                queue.delete(id);
+                try {
+                    const rows = await sql<{ color: number }>(memberRoleColorSql, ...args, id);
+                    if (listScope !== scope || !sameLogScope(scope, foreground()) || rows.length !== 1) continue;
+                    const color = rows[0]?.color;
+                    if (!Number.isInteger(color) || color < 1 || color > 0xffffff) continue;
+                    colors.set(id, color);
+                    members?.update?.(id);
+                } catch { }
+            }
+        } finally { reading = false; }
+    }
+
+    function renderMember({ userId }: { userId: string }) {
+        if (!active || !settings.roleColorEverywhereMembers || !settings.roleColorEverywhereEnabled
+            || !isSnowflake(userId) || !listScope || !sameLogScope(listScope, foreground())) return null;
+        const color = colors.get(userId);
+        if (color === undefined && colors.size < 512 && queue.size < maxPendingReads) {
+            colors.set(userId, 0);
+            queue.add(userId);
+            void Promise.resolve().then(readMembers);
+        }
+        return color ? { text: "●", color: 0xff000000 + color } : null;
+    }
+
+    async function watchList(version: number) {
+        let last = Date.now();
+        while (generation === version && members && host.sleep) {
+            try { await host.sleep(1000); } catch { return; }
+            if (generation !== version || !members) return;
+            const current = foreground();
+            if (Date.now() - last < 60_000 && (listScope ? sameLogScope(listScope, current) : !current)) continue;
+            last = Date.now();
+            resetList();
+            members.update?.();
+        }
+    }
+
     function refresh() {
         generation++;
+        members?.();
+        members = undefined;
+        resetList();
+        if (active && settings.roleColorEverywhereEnabled && settings.roleColorEverywhereMembers && showMembers) {
+            members = ui.addMemberDecoration?.({ render: renderMember });
+            void watchList(generation);
+        }
         if (!active || settings.roleColorEverywhereEnabled !== true) {
             accessory?.();
             accessory = undefined;
