@@ -10,7 +10,7 @@ import { isSnowflake } from "./portable-settings.mjs";
 import { readClassicUrlPatterns, readNativeUrlPatterns } from "./url-highlighter-settings.mjs";
 
 type Setting = { type: "switch"; title: string; default: boolean; onChange(): void; };
-type Preview = { text: string; color: number; markup?: true; };
+type Preview = { text: string; color: number; markup?: true; textColor?: number; };
 type Rule = { segments: (string | RegExp)[]; color: number; };
 type Place = { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
 type Context = Place & {
@@ -22,11 +22,13 @@ interface Host {
     settings: { define(schema: {
         urlHighlighterEnabled: Setting;
         urlHighlighterBold: Setting;
+        urlHighlighterSingleLink: Setting;
         urlHighlighterEmbeds?: Setting;
         urlHighlighterPatterns: { type: "text"; title: string; description: string; default: string; multiline: true; onChange(): void; };
     }): {
         readonly urlHighlighterEnabled: boolean;
         readonly urlHighlighterBold: boolean;
+        readonly urlHighlighterSingleLink?: boolean;
         readonly urlHighlighterEmbeds?: boolean;
         readonly urlHighlighterPatterns: string;
     }; };
@@ -108,14 +110,14 @@ function maskedLinkRanges(source: string) {
     return ranges;
 }
 
-function visibleMatches(source: string, embedLinks: readonly unknown[], rules: readonly Rule[], bold: boolean) {
+function visibleMatches(source: string, embedLinks: readonly unknown[], rules: readonly Rule[], bold: boolean, tintSingle: boolean) {
     const previews: Preview[] = [];
     const seen = new Set<string>();
     const masked = maskedLinkRanges(source);
     let candidates = 0;
     let hidden = false;
 
-    function addLink(text: string) {
+    function addLink(text: string, fromContent = false) {
         if (text.length > maxLinkLength || forbiddenCharacters.test(text)) return;
         const url = text.toLowerCase();
         const parsed = authority.exec(url);
@@ -129,7 +131,10 @@ function visibleMatches(source: string, embedLinks: readonly unknown[], rules: r
         if (seen.has(key)) return;
         seen.add(key);
         const label = "Lien correspondant · " + hostname;
-        previews.push(bold ? { text: `**${label}**`, color: first.color, markup: true } : { text: label, color: first.color });
+        const preview: Preview = bold ? { text: `**${label}**`, color: first.color, markup: true } : { text: label, color: first.color };
+        // Sunbird tints the whole body. Never apply the tint to surrounding prose or an embed.
+        if (tintSingle && fromContent && source.trim() === text) preview.textColor = first.color;
+        previews.push(preview);
     }
 
     transformOutsideCode(source, (prose, offset) => {
@@ -142,7 +147,7 @@ function visibleMatches(source: string, embedLinks: readonly unknown[], rules: r
             if (previews.length >= maxPreviews || candidates++ >= maxCandidates) break;
             const preceding = prose.slice(0, token.index);
             if ((preceding && !/[\s([{]$/u.test(preceding)) || hiddenDestination.test(preceding) || text.length > maxLinkLength) continue;
-            addLink(text.replace(/[),.\];!:}]+$/u, ""));
+            addLink(text.replace(/[),.\];!:}]+$/u, ""), true);
         }
         return prose;
     });
@@ -172,6 +177,9 @@ export function registerUrlHighlighter(host: Host,
 
     const settings = host.settings.define({
         urlHighlighterEnabled: { type: "switch", title, default: defaults.enabled === true, onChange: refresh },
+        urlHighlighterSingleLink: {
+            type: "switch", title: "Colorer le texte si le message contient uniquement un lien", default: false, onChange: refresh
+        },
         urlHighlighterBold: { type: "switch", title: "Afficher les liens correspondant en gras", default: defaults.boldUrls === true, onChange: refresh },
         ...(attachEmbeds && { urlHighlighterEmbeds: {
             type: "switch", title: "Surligner aussi les liens des aperçus", default: defaults.highlightEmbeds === true, onChange: refresh
@@ -206,7 +214,7 @@ export function registerUrlHighlighter(host: Host,
         if (content !== message.content || links.length !== embedLinks.length || links.some((link, index) => link !== embedLinks[index])) {
             content = message.content;
             embedLinks = links;
-            previews = visibleMatches(content, links, rules, settings.urlHighlighterBold === true);
+            previews = visibleMatches(content, links, rules, settings.urlHighlighterBold === true, settings.urlHighlighterSingleLink === true);
         }
         return previews[index];
     }

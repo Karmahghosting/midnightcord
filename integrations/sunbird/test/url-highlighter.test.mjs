@@ -49,6 +49,19 @@ function fixture(defaults = { enabled: true, patterns: [example] }) {
     };
 }
 
+test("native body tint is opt-in and limited to a single bare, visible matching link", () => {
+    const f = fixture();
+    const link = "https://docs.example.com/page";
+    assert.equal(f.render(link)[0].textColor, undefined);
+    f.set("urlHighlighterSingleLink", true);
+    assert.equal(f.render(link)[0].textColor, 0xffeb7396);
+    for (const text of ["Voir " + link, link + " ailleurs", link + "\n" + link, "||" + link + "||", "[texte](" + link + ")"]) {
+        assert.ok(f.render(text).every(row => row.textColor === undefined));
+    }
+    f.set("urlHighlighterSingleLink", false);
+    assert.equal(f.render(link)[0].textColor, undefined);
+});
+
 test("registers native settings and honors ordered Classic star/question patterns with independent colors", () => {
     const f = fixture({ enabled: false, patterns: [
         { pattern: "*.Example.com/rele?se", color: "#123456" }, example,
