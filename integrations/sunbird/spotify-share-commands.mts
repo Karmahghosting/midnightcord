@@ -10,9 +10,11 @@ type Place = { currentUserId?: string | null; channelId?: string | null; };
 type Scope = { accountId: string; channelId: string; };
 type Button = { label: string; onPress(): void; };
 type Page = { revoke(): void; };
-type View = { page?: Page; };
+type View = { page?: Page; message?: string; };
+type Input = { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
 type Activity = {
     type?: number; name?: string; sync_id?: string; details?: string;
+    details_url?: string; state_url?: string; assets?: { large_url?: string; small_url?: string; };
     metadata?: { type?: string; album_id?: string; artist_ids?: string[]; };
     timestamps?: { start?: number; end?: number; };
 };
@@ -31,9 +33,10 @@ interface Host {
     ui?: {
         currentPlace?(): Place;
         supportsRevocablePageOnClose?: true;
+        supportsRevocablePageInput?: true;
         openRevocablePage?(options: {
             title: string;
-            sections: ({ type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; })[];
+            sections: ({ type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; } | Input)[];
             onClose(): void;
         }): Page;
         insertComposerForForeground?(options: Scope & { text: string; }): Promise<boolean>;
@@ -53,18 +56,29 @@ function spotifyId(value: unknown) {
     return typeof value === "string" && value.length === 22 && !/[^a-zA-Z0-9]/.test(value) ? value : undefined;
 }
 
+// Some presences omit metadata but provide official clickable labels.
+// Only retain an unambiguous Spotify ID. The source URL is never inserted.
+function labelId(value: unknown, kind: "track" | "artist" | "album") {
+    if (typeof value !== "string" || value.length > 512 || /[^\x21-\x7e]/.test(value)) return;
+    const match = /^https:\/\/open\.spotify\.com\/(?:intl-[a-z]{2}\/)?(track|artist|album)\/([A-Za-z0-9]{22})(?:\?si=[\w-]{1,128})?$/.exec(value);
+    if (match?.[1] === kind) return match[2];
+}
+
 function playing(accountId: string, presence: Session, now: number): Song | undefined {
     if (presence?.status === "offline" || !Array.isArray(presence?.activities)) return;
     const activity = presence.activities.find(item => item?.name === "Spotify" && item.type === 2);
-    const track = spotifyId(activity?.sync_id);
+    const track = activity?.sync_id === undefined ? labelId(activity?.details_url, "track") : spotifyId(activity.sync_id);
     const { start, end } = activity?.timestamps ?? {};
     const metadata = activity?.metadata;
     if (!track || (metadata?.type != null && metadata.type !== "track")
         || typeof start !== "number" || !Number.isSafeInteger(start) || start > now
         || typeof end !== "number" || !Number.isSafeInteger(end) || end <= now || end - start > 86_400_000) return;
+    const album = metadata?.album_id === undefined ? labelId(activity?.assets?.large_url, "album") : spotifyId(metadata.album_id);
+    const artist = metadata?.artist_ids === undefined
+        ? labelId(activity?.state_url, "artist") ?? labelId(activity?.assets?.small_url, "artist")
+        : spotifyId(Array.isArray(metadata.artist_ids) ? metadata.artist_ids[0] : undefined);
     return {
-        accountId, track, end, album: spotifyId(metadata?.album_id),
-        artist: spotifyId(Array.isArray(metadata?.artist_ids) ? metadata.artist_ids[0] : undefined),
+        accountId, track, end, album, artist,
         title: typeof activity?.details === "string" ? activity.details.slice(0, 120).trim() : ""
     };
 }
@@ -105,6 +119,7 @@ export function registerSpotifyShareCommands(host: Host, preferences: { enabled?
     function close() {
         const old = view;
         view = undefined;
+        if (old) old.message = undefined;
         try { old?.page?.revoke(); } catch { }
     }
     function reset(id?: string) {
@@ -180,20 +195,34 @@ export function registerSpotifyShareCommands(host: Host, preferences: { enabled?
             if (!id) return;
             buttons.push({ label, onPress() {
                 if (view !== next) return;
+                const message = next.message;
                 close();
-                void write(target, current, "https://open.spotify.com/" + kind + "/" + id);
+                const url = "https://open.spotify.com/" + kind + "/" + id;
+                void write(target, current, message ? message + " " + url : url);
             } });
         };
         choice("Morceau", "track", current.track);
         choice("Album", "album", current.album);
         choice("Artiste", "artist", current.artist);
+        const input: Input[] = ui?.supportsRevocablePageInput === true ? [{
+            type: "input", label: "Message facultatif avant le lien", initial: "", maxLength: 1000,
+            onSubmit(text) {
+                if (view !== next || current !== song || current.end <= now()
+                    || !scope({ currentUserId: target.accountId, channelId: target.channelId })) return;
+                if (typeof text !== "string" || text.length > 1000 || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(text))
+                    return notice("Utilise une seule ligne de 1 000 caractères maximum.");
+                next.message = text.trim();
+                notice(next.message ? "Message prêt. Choisis le lien à insérer." : "Message retiré.");
+            }
+        }] : [];
         try {
             const page = open({
                 title: label, sections: [
                     { type: "text", text: (current.title ? current.title + "\n" : "") + "Choisis le lien à insérer dans le brouillon." },
+                    ...input,
                     { type: "buttons", buttons }
                 ],
-                onClose() { if (view === next) view = undefined; }
+                onClose() { next.message = undefined; if (view === next) view = undefined; }
             });
             if (view === next) next.page = page;
             else page.revoke();

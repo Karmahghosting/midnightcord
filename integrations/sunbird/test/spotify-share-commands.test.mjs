@@ -38,6 +38,7 @@ function fixture({ enabled = true, insert = async () => true, without, gateway =
         ui: {
             currentPlace: () => ({ ...place }),
             supportsRevocablePageOnClose: true,
+            supportsRevocablePageInput: true,
             openRevocablePage(spec) {
                 const page = { ...spec, closed: false, revoke() { this.closed = true; spec.onClose(); } };
                 pages.push(page);
@@ -108,6 +109,50 @@ test("SpotifyShareCommands inserts one canonical URL only on explicit song, albu
     }
     assert.deepEqual(f.drafts, ["track/" + track, "album/" + album, "artist/" + artist]
         .map(path => ({ accountId, channelId, text: "https://open.spotify.com/" + path })));
+});
+
+test("optional text stays on its page and accompanies only the explicitly chosen link in the draft", () => {
+    const f = fixture();
+    f.presence();
+    f.open();
+    const input = f.pages[0].sections.find(section => section.type === "input");
+    input.onSubmit("  ma découverte  ");
+    assert.deepEqual(f.drafts, []);
+    f.buttons()[1].onPress();
+    assert.equal(f.drafts[0].text, "ma découverte https://open.spotify.com/album/" + album);
+    f.open();
+    input.onSubmit("ancien message");
+    const current = f.pages[1].sections.find(section => section.type === "input");
+    current.onSubmit("x".repeat(1001));
+    current.onSubmit("x\ny");
+    f.buttons()[0].onPress();
+    assert.equal(f.drafts[1].text, "https://open.spotify.com/track/" + track);
+    const legacy = fixture({ without: "supportsRevocablePageInput" });
+    legacy.presence();
+    legacy.open();
+    assert.equal(legacy.pages[0].sections.some(section => section.type === "input"), false);
+});
+
+test("missing Spotify metadata uses only official typed label links and never propagates tracking parameters", () => {
+    const f = fixture();
+    const fallback = {
+        ...activity, metadata: undefined, sync_id: undefined, details_url: "https://open.spotify.com/track/" + track + "?si=tracking",
+        assets: { large_url: "https://open.spotify.com/intl-fr/album/" + album }, state_url: "https://open.spotify.com/artist/" + artist
+    };
+    f.presence([fallback]);
+    f.open();
+    assert.deepEqual(f.buttons().map(button => button.label), ["Morceau", "Album", "Artiste"]);
+    f.buttons()[0].onPress();
+    assert.equal(f.drafts[0].text, "https://open.spotify.com/track/" + track);
+    f.presence([{ ...fallback, assets: { large_url: "https://evil.invalid/album/" + album }, state_url: fallback.details_url }]);
+    f.open();
+    assert.deepEqual(f.buttons().map(button => button.label), ["Morceau"]);
+    for (const bad of [{ sync_id: null }, { details_url: fallback.details_url + "&redirect=bad" },
+        { details_url: "https://open.spotify.com.test/track/" + track }]) {
+        f.presence([{ ...fallback, ...bad }]);
+        f.open();
+    }
+    assert.equal(f.pages.length, 2);
 });
 
 test("SpotifyShareCommands rejects non-self, expired, malformed and local activity, never sharing arbitrary URLs", () => {
