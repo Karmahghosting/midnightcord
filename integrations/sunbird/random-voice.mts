@@ -18,13 +18,14 @@ type Setting = Switch | { type: "button"; title: string; onPress(): void; }
 type Defaults = {
     enabled?: boolean; avoidStages?: boolean; avoidAfk?: boolean;
     UserAmount?: number; spacesLeft?: number; vcLimit?: number;
-    UserAmountOperation?: string; spacesLeftOperation?: string; vcLimitOperation?: string;
+    UserAmountOperation?: string; spacesLeftOperation?: string; vcLimitOperation?: string; autoNavigate?: boolean;
 };
 type Remove = () => void;
 type Request = { scope: MessageLogScope; started: number; stop?: Remove; };
 type Room = CachedChannelPermissions & { kind: unknown; capacity: unknown; afk: unknown; };
 
 interface Host extends Omit<MemberVoiceCountHost, "ui"> {
+    discord?: { voice?(action: "join", channelId: string): Promise<void>; };
     settings: { define(schema: Record<string, Setting>): Readonly<Record<string, string | number | boolean>>; };
     ui: Omit<MemberVoiceCountHost["ui"], "currentPlace"> & {
         currentPlace?(): { currentUserId?: unknown; guildId?: unknown; channelId?: unknown; };
@@ -65,6 +66,7 @@ export function registerRandomVoice(host: Host, defaults: Defaults = {}, random 
     const navigate = ui.openUrl.bind(ui);
     const sleep = host.sleep.bind(host);
     const sql = stores.sql.bind(stores);
+    const voice = typeof host.discord?.voice === "function" ? host.discord.voice.bind(host.discord) : undefined;
     let account: string | null | undefined;
     let active = true;
     let request: Request | undefined;
@@ -81,6 +83,10 @@ export function registerRandomVoice(host: Host, defaults: Defaults = {}, random 
     const settings = host.settings.define({
         randomVoiceEnabled: { type: "switch", title: "Tirage d’un salon vocal du serveur actif", default: defaults.enabled === true, onChange: refresh },
         randomVoicePick: { type: "button", title: label, onPress: pick },
+        ...(voice && {
+            randomVoiceJoin: { type: "switch" as const, title: "Rejoindre directement le salon tiré", default: true, onChange: cancel },
+            randomVoiceNavigate: { type: "switch" as const, title: "Ouvrir aussi le salon après la connexion", default: defaults.autoNavigate === true, onChange: cancel }
+        }),
         ...(ui.addShortcut && {
             randomVoiceShortcut: { type: "switch" as const, title: "Activer le raccourci dans Discord", default: false, onChange: refresh },
             randomVoiceShortcutKey: { type: "select" as const, title: "Raccourci pour ouvrir un vocal", default: "y",
@@ -143,6 +149,18 @@ export function registerRandomVoice(host: Host, defaults: Defaults = {}, random 
             && matches(limit - count, settings.randomVoiceSpacesOperation, settings.randomVoiceSpaces);
     }
 
+    async function enter(guild: string, id: string) {
+        const url = `discord://-/channels/${guild}/${id}`;
+        if (!voice || settings.randomVoiceJoin !== true) return navigate(url);
+        try {
+            await voice("join", id);
+        } catch {
+            toast("Connexion directe indisponible, le salon est ouvert à la place.");
+            return navigate(url);
+        }
+        if (settings.randomVoiceNavigate === true) navigate(url);
+    }
+
     async function draw(expected: Request) {
         const ids = new Set<string>();
         try {
@@ -162,7 +180,7 @@ export function registerRandomVoice(host: Host, defaults: Defaults = {}, random 
                 const index = Math.floor(random() * candidates.length);
                 const [id] = candidates.splice(index, 1);
                 if (await eligible(expected, id) && current(expected)) {
-                    navigate(`discord://-/channels/${expected.scope.guildId}/${id}`);
+                    await enter(expected.scope.guildId, id);
                     return;
                 }
             }
@@ -204,6 +222,6 @@ export function registerRandomVoice(host: Host, defaults: Defaults = {}, random 
     host.onAccountSwitch(value => { account = isSnowflake(value) ? value : null; cancel(); });
     host.onUnload(() => { active = false; refresh(); });
     refresh();
-    return { title: "RandomVoice", description: "Ouvre au hasard un vocal accessible du serveur actif. Rejoins l’appel depuis Discord.",
+    return { title: "RandomVoice", description: voice ? "Rejoint au hasard un vocal accessible du serveur actif." : "Ouvre au hasard un vocal accessible du serveur actif. Rejoins l’appel depuis Discord.",
         buttons: [{ label, onPress: pick }], refresh };
 }

@@ -21,7 +21,7 @@ const voice = (user, room) => ({ guild_id: guild, user_id: user, channel_id: roo
 const link = id => `discord://-/channels/${guild}/${id}`;
 const people = (room, count) => Array.from({ length: count }, (_, i) => voice(String(BigInt(room) * 10n + BigInt(i)), room));
 
-function fixture(t, { preferences, delayed, random = () => 0, visible = true } = {}) {
+function fixture(t, { preferences, delayed, random = () => 0, visible = true, join } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     for (const table of ["meta", "channels", "guilds", "members"]) db.exec(`CREATE TABLE ${table}(k TEXT PRIMARY KEY, v TEXT)`);
@@ -42,9 +42,10 @@ function fixture(t, { preferences, delayed, random = () => 0, visible = true } =
 
     let clock = 0, schema, button, shortcut;
     const place = { currentUserId: account, guildId: guild, channelId: current };
-    const settings = {}, observations = [], hooks = new Map(), opened = [], notices = [], reads = [], switches = [], unloads = [], waits = [];
+    const settings = {}, observations = [], hooks = new Map(), opened = [], notices = [], reads = [], switches = [], unloads = [], waits = [], joins = [];
     const plugin = registerRandomVoice({
         platform: "windows",
+        ...(join && { discord: { async voice(...args) { joins.push(args); return join(...args); } } }),
         settings: { define(spec) {
             schema = spec;
             for (const [k, item] of Object.entries(spec)) settings[k] = item.default;
@@ -79,7 +80,7 @@ function fixture(t, { preferences, delayed, random = () => 0, visible = true } =
         if (!observer?.removed) observer?.render({ channelId: id, currentUserId: actor, visible: verified });
     }
     return {
-        settings, opened, notices, plugin, schema, draw, reads, room, server, place, waits, observations,
+        settings, opened, notices, plugin, schema, draw, reads, room, server, place, waits, observations, joins,
         get button() { return button; },
         get shortcut() { return shortcut; },
         async seed(rows = [...people(studio, 4), ...people(stage, 5)]) {
@@ -217,4 +218,38 @@ test("exposes a focused shortcut only by choice and releases the native handles 
     f.unload();
     assert.equal(f.button, undefined);
     assert.ok(f.observations.every(item => item.removed));
+});
+
+test("joins the drawn room directly when the host can, and opens it only on request or failure", async t => {
+    const f = fixture(t, { random: () => 0.99, join: async () => {} });
+    assert.equal(f.settings.randomVoiceJoin, true);
+    assert.equal(f.settings.randomVoiceNavigate, false);
+    await f.seed();
+    await f.pick();
+    await setImmediate();
+    assert.deepEqual(f.joins, [["join", stage]]);
+    assert.deepEqual(f.opened, []);
+
+    f.set("randomVoiceNavigate", true);
+    await f.pick();
+    await setImmediate();
+    assert.equal(f.joins.length, 2);
+    assert.deepEqual(f.opened, [link(stage)]);
+
+    f.set("randomVoiceJoin", false);
+    await f.pick();
+    await setImmediate();
+    assert.equal(f.joins.length, 2);
+    assert.deepEqual(f.opened, [link(stage), link(stage)]);
+
+    const failing = fixture(t, { random: () => 0.99, join: async () => { throw new Error("not in build"); } });
+    await failing.seed();
+    await failing.pick();
+    await setImmediate();
+    assert.equal(failing.joins.length, 1);
+    assert.deepEqual(failing.opened, [link(stage)]);
+    assert.equal(failing.notices.length, 1);
+
+    const legacy = fixture(t);
+    assert.equal("randomVoiceJoin" in legacy.settings, false);
 });
