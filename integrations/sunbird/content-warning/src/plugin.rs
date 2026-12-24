@@ -23,6 +23,11 @@ struct Options {
         description = "Une expression par ligne, en respectant les majuscules. La liste locale vide désactive le filtre."
     )]
     words: String,
+    #[setting(
+        key = "hideEmbeds", title = "Masquer aussi les aperçus de liens", default = false,
+        description = "Les aperçus d’un message concerné disparaissent localement jusqu’au prochain chargement, sans spoiler pour les révéler."
+    )]
+    embeds: bool,
 }
 
 const EVENT: u32 = 1;
@@ -30,6 +35,7 @@ const HISTORY: u32 = 2;
 
 struct Active {
     rules: Rules,
+    embeds: bool,
     _events: [Subscription; 2],
     _history: Interceptor,
 }
@@ -46,11 +52,13 @@ fn configure(options: Options) -> Result<(), String> {
     ACTIVE.with_borrow_mut(|current| {
         if let Some(active) = current {
             active.rules = rules;
+            active.embeds = options.embeds;
             return Ok(());
         }
         let all = Filter { channel: None, guild: None, author: None };
         *current = Some(Active {
             rules,
+            embeds: options.embeds,
             _events: [
                 intercept(EVENT, Event::MessageCreate.name(), all).map_err(|e| e.name().to_owned())?,
                 intercept(EVENT, Event::MessageUpdate.name(), all).map_err(|e| e.name().to_owned())?,
@@ -83,9 +91,9 @@ impl rules::Attachment for Attachment {
     }
 }
 
-// Embeds and interactive content cannot be covered by an attachment flag.
+// Interactive content cannot be covered by an attachment flag.
 // Skip those rows and partial edits whose attachment list is unavailable.
-fn eligible(message: &Message, source: Source) -> bool {
+fn eligible(message: &Message, source: Source, embeds: bool) -> bool {
     let json = message.json();
     let row = Incoming {
         id: message.id(),
@@ -105,7 +113,7 @@ fn eligible(message: &Message, source: Source) -> bool {
     {
         return false;
     }
-    json.get("embeds").is_some_and(empty)
+    json.get("embeds").is_some_and(|field| field.kind() == Kind::Array && (embeds || field.items().is_empty()))
         && ["components", "sticker_items", "stickers", "message_snapshots", "mentions", "mention_roles"]
             .iter().all(|key| json.get(key).is_none_or(empty))
         && ["poll", "deleted_at", "call", "activity"].iter()
@@ -114,10 +122,11 @@ fn eligible(message: &Message, source: Source) -> bool {
             .all(|key| json.get(key).is_none_or(|v| v.boolean() == Some(false)))
 }
 
-fn apply(rules: &Rules, source: Source, message: &Message) {
+fn apply(active: &Active, source: Source, message: &Message) {
     let Some(content) = message.content() else { return };
-    let Some(hidden) = rules.conceal(&content) else { return };
-    if !eligible(message, source) { return; }
+    let Some(hidden) = active.rules.conceal(&content) else { return };
+    if !eligible(message, source, active.embeds) { return; }
+    let previews = message.json().get("embeds").is_some_and(|field| !empty(field));
     let Some(raw) = message.json().get("attachments").filter(|v| v.kind() == Kind::Array) else { return };
     let files = raw.items();
     if files.len() > rules::MAX_ATTACHMENTS || files.iter().any(|file| {
@@ -127,7 +136,13 @@ fn apply(rules: &Rules, source: Source, message: &Message) {
     if files.len() != attachments.len() || attachments.iter().any(|a| a.id().is_none_or(|id| id == 0))
         || account() != Some(source.owner)
     { return; }
-    rules::conceal_message(&attachments, || message.set_content(&hidden).is_ok());
+    let flags = message.flags();
+    rules::conceal_message(&attachments, || {
+        if previews && message.set_flags(flags | MessageFlags::SUPPRESS_EMBEDS).is_err() { return false; }
+        if message.set_content(&hidden).is_ok() { return true; }
+        if previews { let _ = message.set_flags(flags); }
+        false
+    });
 }
 
 struct MidnightcordContentWarning;
@@ -137,7 +152,7 @@ struct MidnightcordContentWarning;
     enabled: false,
     grants: [rewrite, discord_write],
     settings: Options,
-    description: "Masque localement le texte et les fichiers joints quand le texte contient une expression choisie. Clique sur chaque spoiler pour le révéler.",
+    description: "Masque localement le texte, les fichiers joints et, au choix, les aperçus quand le texte contient une expression choisie. Clique sur chaque spoiler pour le révéler.",
     author: "Midnightcord, port de ContentWarning par camila314",
     version: "0.1.0",
 )]
@@ -156,7 +171,7 @@ impl Plugin for MidnightcordContentWarning {
         if tag == EVENT && let (Some(owner), Some(channel), Some(message)) = (account(), payload.channel(), payload.message()) {
             ACTIVE.with_borrow(|active| {
                 if let Some(active) = active {
-                    apply(&active.rules, Source { owner, channel, guild: payload.guild() }, &message);
+                    apply(active, Source { owner, channel, guild: payload.guild() }, &message);
                 }
             });
         }
@@ -172,7 +187,7 @@ impl Plugin for MidnightcordContentWarning {
         ACTIVE.with_borrow(|active| {
             let Some(active) = active else { return };
             for message in body.messages().into_iter().take(100) {
-                apply(&active.rules, source, &message);
+                apply(active, source, &message);
             }
         });
         None
