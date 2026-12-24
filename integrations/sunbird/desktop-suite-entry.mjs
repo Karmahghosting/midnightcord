@@ -167,9 +167,9 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const quietHours = registerQuietHoursAlerts(host, undefined, { quietDigest: preferences.QuietHours?.quietDigest });
     const smartPing = registerSmartPingFilters(host, preferences.SmartPingFilters);
     const onePing = registerOnePingPerDm(host, preferences.OnePingPerDM);
-    registerPrivateNotifications(host, onePing?.native);
     const channelNames = registerCleanChannelName(host, preferences.CleanChannelName);
-    const streamDms = registerNoDmWhileStreaming(host, preferences.NoDMWhileStreaming, privacyShield?.isSharing);
+    const streamDms = registerNoDmWhileStreaming(host, preferences.NoDMWhileStreaming, privacyShield?.isSharing, privacyShield?.onSharingChange);
+    registerPrivateNotifications(host, onePing?.native, streamDms?.native);
     const suppressAlert = async (scope, message, author, channelKind) =>
         Boolean(await smartPing?.suppressAlert(scope, message, author) || await onePing?.suppress(scope, message, author)
             || streamDms?.suppress(scope, channelKind));

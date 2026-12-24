@@ -5,6 +5,7 @@ import test from "node:test";
 
 import { registerPrivacyShield } from "../privacy-shield.mts";
 import { registerNoDmWhileStreaming } from "../no-dm-while-streaming.mts";
+import { registerPrivateNotifications } from "../private-notifications.mts";
 
 const owner = "123456789012345678";
 const other = "223456789012345678";
@@ -83,6 +84,78 @@ test("private alerts follow the foreground share independently of the PrivacyShi
     assert.equal(plugin.suppress(scope, 1), false);
     f.emit("voice", voice());
     f.unload();
+    assert.equal(plugin.suppress(scope, 1), false);
+});
+
+test("streaming filters native MP notifications and holds the sidebar only for the lifetime of the share", () => {
+    const f = fixture();
+    const changes = [], settings = {};
+    let schema, unload, decision, kind = 1;
+    const host = {
+        gateway: { messageCreate: "messages" },
+        hook(signal, handler) { assert.equal(signal, "messages"); decision = handler.suppressNotification; },
+        stores: { privateMessageState: () => ({ accountId: owner, kind, hasUnread: false }) },
+        settings: { define(spec) {
+            schema = spec;
+            for (const [k, item] of Object.entries(spec)) settings[k] = item.default;
+            return settings;
+        } },
+        ui: {
+            supportsHiddenConversations: true,
+            hide(key) { changes.push(key); return () => changes.push("restore"); }
+        },
+        onUnload(fn) { unload = fn; }
+    };
+    const plugin = registerNoDmWhileStreaming(host, { enabled: true }, f.shield.isSharing, f.shield.onSharingChange);
+    registerPrivateNotifications(host, plugin.native);
+    const set = (key, value) => { settings[key] = value; schema[key].onChange?.(value); };
+    const message = { author: { id: other }, channel_id: channel, id: "423456789012345678" };
+    assert.equal(decision(message), false);
+    f.emit("voice", voice());
+    assert.equal(decision(message), true);
+    assert.equal(decision({ ...message, guild_id: channel }), false);
+    assert.equal(decision({ ...message, author: { id: owner } }), false);
+    assert.deepEqual(changes, []);
+    set("noDmWhileStreamingSidebar", true);
+    f.emit("voice", voice());
+    f.emit("voice", voice({ session_id: "stale", channel_id: null }));
+    assert.deepEqual(changes, ["dm.conversations"]);
+    kind = 3;
+    assert.equal(decision(message), false);
+    set("noDmWhileStreamingGroups", true);
+    assert.equal(decision(message), true);
+    f.emit("voice", voice({ self_stream: false }));
+    assert.equal(decision(message), false);
+    assert.deepEqual(changes, ["dm.conversations", "restore"]);
+    f.emit("voice", voice());
+    f.switchTo(other);
+    assert.deepEqual(changes.slice(2), ["dm.conversations", "restore"]);
+    assert.equal(decision(message), false);
+    f.switchTo(owner);
+    set("noDmWhileStreamingManual", true);
+    assert.equal(decision(message), true);
+    assert.equal(plugin.suppress({ accountId: owner, guildId: null }, 1), true);
+    set("noDmWhileStreamingEnabled", false);
+    assert.deepEqual(changes.slice(4), ["dm.conversations", "restore"]);
+    assert.equal(decision(message), false);
+    set("noDmWhileStreamingEnabled", true);
+    unload();
+    f.emit("voice", voice());
+    assert.equal(decision(message), false);
+    assert.deepEqual(changes.slice(6), ["dm.conversations", "restore"]);
+});
+
+test("manual protection works without the new sidebar API and never offers an inert sidebar switch", () => {
+    const f = fixture();
+    const settings = { noDmWhileStreamingEnabled: true, noDmWhileStreamingManual: true };
+    const plugin = registerNoDmWhileStreaming({ settings: { define(options) {
+        assert.ok(!("noDmWhileStreamingSidebar" in options));
+        return settings;
+    } } }, {}, f.shield.isSharing, f.shield.onSharingChange);
+    const scope = { accountId: owner, guildId: null };
+    assert.equal(plugin.suppress(scope, 1), true);
+    assert.equal(plugin.suppress(scope, 3), false);
+    settings.noDmWhileStreamingManual = false;
     assert.equal(plugin.suppress(scope, 1), false);
 });
 

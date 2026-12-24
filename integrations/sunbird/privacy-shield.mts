@@ -66,6 +66,14 @@ export function registerPrivacyShield<NativeUi extends Ui>(host: Host<NativeUi>,
     let active = true;
     let selectedAccount: string | null | undefined;
     let stream: Stream | undefined;
+    const sharingListeners = new Set<(account?: string) => void>();
+    function setStream(next?: Stream) {
+        const previous = stream?.account;
+        stream = next;
+        if (previous !== next?.account) {
+            for (const listener of sharingListeners) listener(next?.account);
+        }
+    }
     let masked = false;
     let suppressed = 0;
     let settings: Readonly<Settings> | undefined;
@@ -118,11 +126,11 @@ export function registerPrivacyShield<NativeUi extends Ui>(host: Host<NativeUi>,
         if (channel === null) {
             if (previous?.session !== session) return;
         } else if (sharing === true) {
-            stream = { account, session };
+            setStream({ account, session });
             update();
             return;
         } else if (sharing !== false && !fullVoiceState(row)) return;
-        stream = undefined;
+        setStream();
         update(previous !== undefined);
     }
 
@@ -170,7 +178,7 @@ export function registerPrivacyShield<NativeUi extends Ui>(host: Host<NativeUi>,
     });
 
     function reset() {
-        stream = undefined;
+        setStream();
         masked = false;
         suppressed = 0;
         clearBanners();
@@ -211,6 +219,11 @@ export function registerPrivacyShield<NativeUi extends Ui>(host: Host<NativeUi>,
     return {
         ui: messageUi,
         isSharing(account: string) { return stream?.account === account && foreground() === account; },
+        onSharingChange(listener: (account?: string) => void) {
+            sharingListeners.add(listener);
+            listener(stream?.account);
+            return () => sharingListeners.delete(listener);
+        },
         mayShowMessagePreviews() { return !masked; },
         module: { title, description: "Masque les notifications de messages de Midnightcord pendant ton partage Discord." }
     };
