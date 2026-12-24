@@ -5,6 +5,7 @@
 
 import { nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
+import { type GuildAction, type GuildMenu, type ServerEmojiReader, selectedGuild, serverEmojis } from "./server-emojis.mts";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mts";
 import { customEmojiMarkdown, visibleCustomEmojis, visibleExpressionSegments } from "./visible-expression-markup.mts";
 
@@ -26,10 +27,11 @@ interface MessageContext {
     };
 }
 
-type Switch = { type: "switch"; title: string; default: boolean; };
+type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
 type Action = { label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void; };
 
 interface Host {
+    discord?: { getForForeground?: ServerEmojiReader; canReadForForeground?(path: string): boolean; };
     settings: {
         define(schema: { copyEmojiMarkdownEnabled: Switch; copyEmojiMarkdownUnicode?: Switch; }):
             { readonly copyEmojiMarkdownEnabled: boolean; readonly copyEmojiMarkdownUnicode?: boolean; };
@@ -37,6 +39,8 @@ interface Host {
     ui: {
         currentPlace?(): { channelId?: string | null; guildId?: string | null; currentUserId?: string | null; };
         addMessageAction(action: Action): (() => void) | void;
+        addMenuAction?(action: GuildAction): () => void;
+        choose?(options: { title: string; options: string[]; }): Promise<number>;
         copy(text: string): void;
         toast?(text: string): void;
     };
@@ -72,13 +76,17 @@ function visibleUnicode(content: string): string[] {
 
 export function registerCopyEmojiMarkdown(host: Host, defaults: { enabled?: boolean; copyUnicode?: boolean; } = {}) {
     const { ui } = host;
+    type Source = { account: string; channel: string; guild: string; };
+    let offered: Source | undefined;
+    let pending: Source | undefined;
+    function reset() { offered = pending = undefined; }
     const scoped = typeof ui.currentPlace === "function" && typeof host.onUnload === "function"
         && typeof host.onAccountSwitch === "function";
     const settings = host.settings.define({
         copyEmojiMarkdownEnabled: {
             type: "switch",
             title: "Ajouter « Copier les émojis en Markdown » au menu des messages",
-            default: defaults.enabled === true
+            default: defaults.enabled === true, onChange: reset
         },
         ...(scoped && {
             copyEmojiMarkdownUnicode: {
@@ -91,7 +99,67 @@ export function registerCopyEmojiMarkdown(host: Host, defaults: { enabled?: bool
 
     let active = true;
     let currentUserId: string | null | undefined;
-    host.onAccountSwitch?.(id => { currentUserId = isSnowflake(id) ? id : null; });
+    host.onAccountSwitch?.(id => { currentUserId = isSnowflake(id) ? id : null; reset(); });
+
+    const read = host.discord?.getForForeground?.bind(host.discord);
+    const choose = ui.choose?.bind(ui);
+    function source(context: GuildMenu): Source | undefined {
+        if (!active || settings.copyEmojiMarkdownEnabled !== true) return;
+        try {
+            const place = ui.currentPlace?.();
+            if (!place || !isSnowflake(place.currentUserId) || !isSnowflake(place.channelId) || !isSnowflake(place.guildId)
+                || (currentUserId !== undefined && currentUserId !== place.currentUserId)
+                || selectedGuild(context, place.currentUserId) !== place.guildId
+                || host.discord?.canReadForForeground?.(`/guilds/${place.guildId}/emojis`) !== true) return;
+            return { account: place.currentUserId, channel: place.channelId, guild: place.guildId };
+        } catch { }
+    }
+    async function pick(context: GuildMenu, selection: Source) {
+        if (!read || !choose || pending) return;
+        const { account, channel, guild } = selection;
+        pending = selection;
+        function current() {
+            const place = source(context);
+            return pending === selection && place?.account === account && place.channel === channel && place.guild === guild;
+        }
+        try {
+            const items = await serverEmojis(read, account, guild, current);
+            if (!current()) return;
+            if (!items?.length) return ui.toast?.(items ? "Aucun émoji disponible." : "Liste des émojis indisponible.");
+            const size = 16;
+            let start = 0;
+            while (current()) {
+                const page = items.slice(start, start + size);
+                const options = page.map(item => `:${item.name}: ${item.animated ? "· animé " : ""}· ${item.id}`);
+                const previous = start ? options.push("Page précédente") - 1 : undefined;
+                const next = start + size < items.length ? options.push("Page suivante") - 1 : undefined;
+                const index = await choose({ title: `Émojis · ${1 + start / size}/${Math.ceil(items.length / size)}`, options });
+                if (!current() || !Number.isSafeInteger(index) || index < 0 || index >= options.length) return;
+                if (index === previous) { start -= size; continue; }
+                if (index === next) { start += size; continue; }
+                ui.copy(customEmojiMarkdown(page[index]));
+                ui.toast?.("Émoji copié en Markdown.");
+                return;
+            }
+        } catch {
+            if (current()) ui.toast?.("Impossible de copier cet émoji.");
+        } finally { if (pending === selection) pending = undefined; }
+    }
+    const removePicker = scoped && choose && read && host.discord?.canReadForForeground ? ui.addMenuAction?.({
+        target: "guild",
+        label: "Copier un émoji du serveur en Markdown",
+        visible(context) {
+            offered = source(context);
+            return !!offered;
+        },
+        onPress(context) {
+            const before = offered;
+            offered = undefined;
+            const after = source(context);
+            if (before && before.account === after?.account && before.guild === after.guild && before.channel === after.channel)
+                void pick(context, before);
+        }
+    }) : undefined;
 
     function selectedContent(context: MessageContext) {
         if (!active || !settings.copyEmojiMarkdownEnabled || (currentUserId !== undefined && context.currentUserId !== currentUserId)) return;
@@ -143,6 +211,8 @@ export function registerCopyEmojiMarkdown(host: Host, defaults: { enabled?: bool
 
     host.onUnload?.(() => {
         active = false;
+        reset();
+        removePicker?.();
         removeCustom?.();
         if (typeof removeUnicode === "function") removeUnicode();
     });

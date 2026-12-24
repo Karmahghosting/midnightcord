@@ -20,15 +20,16 @@ function context(content, currentUserId = userId) {
     return { messageId, currentUserId, message: { id: messageId, content } };
 }
 
-function fixture(defaults, scoped = false) {
+function fixture(defaults, scoped = false, picker) {
     const settings = { copyEmojiMarkdownEnabled: undefined };
     const copied = [];
     const actions = [];
     const removed = [];
     const place = { channelId, guildId, currentUserId: userId };
     const toasts = [];
-    let schema, switchAccount, unload;
+    let schema, switchAccount, unload, menu;
     const module = registerCopyEmojiMarkdown({
+        discord: picker?.discord,
         settings: {
             define(definitions) {
                 schema = definitions;
@@ -39,6 +40,8 @@ function fixture(defaults, scoped = false) {
             }
         },
         ui: {
+            addMenuAction(spec) { menu = spec; return () => { menu = undefined; }; },
+            choose: picker?.choose,
             ...(scoped && { currentPlace: () => ({ ...place }) }),
             addMessageAction(options) {
                 actions.push(options);
@@ -50,8 +53,61 @@ function fixture(defaults, scoped = false) {
         onAccountSwitch(listener) { switchAccount = listener; },
         onUnload(listener) { unload = listener; }
     }, defaults);
-    return { module, settings, schema, copied, toasts, action: actions[0], unicode: actions[1], place, removed, switchAccount, unload };
+    return { module, settings, schema, copied, toasts, action: actions[0], unicode: actions[1], place, removed, switchAccount, unload,
+        get menu() { return menu; } };
 }
+
+const server = { target: "guild", id: guildId, guildId, currentUserId: userId };
+const emoji = { name: "wiggle", animated: true, id: "5678901234567890123" };
+const flush = () => new Promise(resolve => setImmediate(resolve));
+function picker(rows, choose) {
+    const reads = [];
+    const f = fixture({ enabled: true }, true, {
+        discord: {
+            canReadForForeground: path => path === `/guilds/${guildId}/emojis`,
+            async getForForeground(...args) {
+                reads.push(args);
+                return { status: 200, text: () => JSON.stringify(rows) };
+            }
+        }, choose
+    });
+    return { f, reads };
+}
+
+test("the active server menu lists only available emojis on demand and copies a selected animated code", async () => {
+    const rows = Array.from({ length: 16 }, (_, i) => ({ name: "duck_" + i, id: String(10000000000000000n + BigInt(i)) }));
+    rows.push(emoji, { ...emoji, id: userId, available: false }, { id: nextUser, name: "bad:name" });
+    const pages = [];
+    const { f, reads } = picker(rows, async view => { pages.push(view); return pages.length === 1 ? 16 : 0; });
+    assert.equal(f.menu.visible({ ...server, id: nextUser }), false);
+    assert.equal(f.menu.visible(server), true);
+    assert.deepEqual(reads, []);
+    f.menu.onPress(server);
+    await flush();
+    assert.deepEqual(reads, [[userId, `/guilds/${guildId}/emojis`]]);
+    assert.equal(pages[0].options[16], "Page suivante");
+    assert.equal(pages[1].options.length, 2);
+    assert.deepEqual(f.copied, [animated]);
+    f.unload();
+    assert.equal(f.menu, undefined);
+});
+
+test("a stale picker or an ambiguous server list cannot modify the clipboard", async () => {
+    for (const change of ["disable", "switch", "move", "unload", "cancel", "duplicate", "mismatch"]) {
+        const gate = Promise.withResolvers();
+        const { f } = picker(change === "duplicate" ? [emoji, emoji] : [emoji], () => gate.promise);
+        assert.ok(f.menu.visible(server));
+        f.menu.onPress(change === "mismatch" ? { ...server, currentUserId: nextUser } : server);
+        await flush();
+        if (change === "disable") f.schema.copyEmojiMarkdownEnabled.onChange();
+        if (change === "switch") { f.switchAccount(nextUser); f.switchAccount(userId); }
+        if (change === "move") f.place.channelId = nextUser;
+        if (change === "unload") f.unload();
+        gate.resolve(change === "cancel" ? -1 : 0);
+        await flush();
+        assert.deepEqual(f.copied, []);
+    }
+});
 
 test("the action is disabled unless opted in or previously enabled", () => {
     const ctx = context(staticEmoji);
