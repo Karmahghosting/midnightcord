@@ -42,6 +42,7 @@ function fixture(t, { enabled = true, support = true, holdPermissions, openUrl }
 
     const menus = [];
     const notices = [];
+    const dismissed = [];
     const toasts = [];
     const queries = [];
     const sleeps = [];
@@ -64,7 +65,7 @@ function fixture(t, { enabled = true, support = true, holdPermissions, openUrl }
                 menus.push(menu);
                 return () => { menu.closed = true; };
             },
-            notify(options) { notices.push(options); },
+            notify(options) { notices.push(options); return () => dismissed.push(options); },
             openUrl,
             toast(value) { toasts.push(value); }
         },
@@ -81,11 +82,12 @@ function fixture(t, { enabled = true, support = true, holdPermissions, openUrl }
         onUnload(fn) { unloads.push(fn); }
     }, { enabled }, () => clock);
     return {
-        feature, menus, notices, toasts, queries, room, guildRecord,
-        get menu() { return menus.at(-1); },
+        feature, menus, notices, dismissed, toasts, queries, room, guildRecord,
+        get menu() { return menus.findLast(item => item.label === "Attendre une place en vocal" && !item.closed); },
+        get leave() { return menus.findLast(item => item.label === "Annuler l’attente dans ce salon" && !item.closed); },
         enable(next) { prefs.waitForSlotEnabled = next; schema.waitForSlotEnabled.onChange(); },
         cancel() { schema.waitForSlotCancel.onPress(); },
-        press(context = menuContext) { menus.at(-1)?.onPress(context); },
+        press(context = menuContext) { this.menu?.onPress(context); },
         observe(signal, payload, ok = true) { hooks.get(signal)?.(payload, ok); },
         draw(id = channel) { return render?.({ channelId: id, currentUserId: account, visible: true }); },
         switchTo(value) { place.currentUserId = value; for (const fn of accountSwitch) fn(value); },
@@ -252,4 +254,70 @@ test("a delayed click cannot open the room after an account switch", async t => 
     pending.resolve();
     await setImmediate();
     assert.deepEqual(opened, []);
+});
+
+test("the selected channel menu swaps queue and leave actions and rejects a stale leave", async t => {
+    const f = fixture(t);
+    await seed(f);
+    assert.equal(f.leave, undefined);
+    f.press();
+    await setImmediate();
+    const leave = f.leave;
+    assert.equal(f.menu.visible(menuContext), false);
+    assert.equal(leave.visible(menuContext), true);
+    for (const context of [
+        { ...menuContext, id: another, channelId: another },
+        { ...menuContext, guildId: otherGuild },
+        { ...menuContext, currentUserId: owner },
+        { ...menuContext, target: "user" }
+    ]) {
+        assert.equal(leave.visible(context), false);
+        leave.onPress(context);
+        assert.equal(f.leave, leave);
+    }
+    leave.onPress({ ...menuContext, guildId: undefined });
+    assert.equal(f.leave, undefined);
+    assert.equal(f.menu.visible(menuContext), true);
+    assert.equal(f.toasts.at(-1), "Attente annulée.");
+    f.press();
+    await setImmediate();
+    leave.onPress(menuContext);
+    assert.equal(f.leave.visible(menuContext), true);
+    f.observe("voice", voice(member, null));
+    await f.tick();
+    await f.tick();
+    assert.equal(f.leave, undefined);
+    assert.equal(f.notices.length, 1);
+});
+
+test("leaving via the channel menu invalidates the slot even during its final cache check", async t => {
+    const pending = Promise.withResolvers();
+    let reads = 0;
+    const f = fixture(t, { holdPermissions: () => { if (++reads === 2) return pending.promise; } });
+    await seed(f);
+    f.press();
+    await setImmediate();
+    f.observe("voice", voice(member, null));
+    await f.tick();
+    assert.equal(reads, 2);
+    f.leave.onPress(menuContext);
+    pending.resolve();
+    await setImmediate();
+    assert.equal(f.leave, undefined);
+    assert.deepEqual(f.notices, []);
+});
+
+test("the temporary room offer is dismissed on expiry or when leaving the server", async t => {
+    for (const reason of ["expired", "guild"]) {
+        const { f, click, opened } = await offer(t);
+        assert.equal(f.notices[0].durationMs, 15_000);
+        if (reason === "expired") f.advance(15_000);
+        else f.goTo(otherGuild);
+        await f.tick();
+        assert.deepEqual(f.dismissed, f.notices);
+        f.goTo(guild);
+        click();
+        await setImmediate();
+        assert.deepEqual(opened, []);
+    }
 });
