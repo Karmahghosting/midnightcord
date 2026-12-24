@@ -101,6 +101,43 @@ test("restores a cached channel on startup and records the next verified place o
     assert.equal(env.opened.length, 1);
 });
 
+test("two restarts follow the last manual choice, even after Discord restores the route itself", async t => {
+    const previous = fixture(t);
+    previous.setPlace({ currentUserId: account, ...server(second) });
+    await previous.start();
+    previous.unload();
+    const restored = fixture(t, { saved: previous.storage });
+    await restored.start();
+    assert.deepEqual(restored.opened, ["discord://-/channels/" + guild + "/" + second]);
+    restored.setPlace({ currentUserId: account, ...server(second) });
+    await restored.wake();
+    restored.setPlace({ currentUserId: account, ...dm(third) });
+    await restored.wake();
+    restored.unload();
+    const last = fixture(t, { saved: restored.storage });
+    last.setPlace({ currentUserId: account, ...dm(third) });
+    await last.start();
+    last.setPlace({ currentUserId: account, ...dm(first) });
+    await last.wake();
+    assert.deepEqual(last.opened, []);
+    assert.deepEqual(last.writes, [{ key: prefix + account, value: dm(first) }]);
+});
+
+test("retries a manually selected route after returning to the saved one", async t => {
+    const env = fixture(t, { saved: new Map([[prefix + account, dm(first)]]) });
+    env.setPlace({ currentUserId: account, ...dm(first) });
+    await env.start();
+    env.setGuild({ unavailable: true });
+    env.setPlace({ currentUserId: account, ...server(second) });
+    for (let i = 0; i < 4; i++) await env.wake();
+    env.setPlace({ currentUserId: account, ...dm(first) });
+    await env.wake();
+    env.setGuild();
+    env.setPlace({ currentUserId: account, ...server(second) });
+    await env.wake();
+    assert.deepEqual(env.writes, [{ key: prefix + account, value: server(second) }]);
+});
+
 test("keeps account histories separate while the native account and cache switch", async t => {
     const env = fixture(t, { saved: new Map([[prefix + account, server(second)], [prefix + otherAccount, dm(third)]]) });
     await env.start();

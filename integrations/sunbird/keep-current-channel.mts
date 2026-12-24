@@ -132,7 +132,14 @@ export function registerKeepCurrentChannel(host: Host, defaults: { enabled?: boo
             watched.waitingForNavigation = false;
         }
         if (watched.waitingForNavigation) return;
-        if (saved && !sameChannel(place, saved) && watched.restoreAttempts < hydrationAttempts) {
+        if (saved && sameChannel(place, saved)) {
+            // Discord already restored the route. A later selection belongs to the user.
+            watched.restoreAttempts = hydrationAttempts;
+            watched.observed = place;
+            watched.recordAttempts = 0;
+            return;
+        }
+        if (saved && watched.restoreAttempts < hydrationAttempts) {
             watched.restoreAttempts++;
             const available = await verified(place.accountId, saved);
             if (!current(watched, place) || !available) return;
@@ -148,7 +155,7 @@ export function registerKeepCurrentChannel(host: Host, defaults: { enabled?: boo
             watched.observed = place;
             watched.recordAttempts = 0;
         }
-        if (!place.channelId || sameChannel(place, saved) || watched.recordAttempts >= hydrationAttempts) return;
+        if (!place.channelId || watched.recordAttempts >= hydrationAttempts) return;
         watched.recordAttempts++;
         const channel = { channelId: place.channelId, guildId: place.guildId };
         const available = await verified(place.accountId, channel);
